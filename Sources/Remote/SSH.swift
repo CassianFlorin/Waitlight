@@ -115,8 +115,19 @@ enum SSH {
         #endif
         var parts = env + ["command", "ssh"] + options(for: host, interactive: true).map(quote) + [quote(host.host)]
         if let remoteCommand { parts.append(quote(remoteCommand)) }
-        return parts.joined(separator: " ")
+        return parts.joined(separator: " ") + "; printf " + quote(terminalReset)
     }
+
+    /// Printed by the local shell once ssh exits. When the connection drops,
+    /// whatever ran on the server (tmux, an agent, vim) never gets to undo the
+    /// modes it turned on, and clicks and keys then arrive at the local prompt
+    /// as `0;19;32M0;5u`. Turns off mouse reporting (9, 1000-1003, 1005/1006,
+    /// 1015/1016), focus events (1004) and application cursor keys (1), shows
+    /// the cursor, resets modifyOtherKeys, leaves a stuck alternate screen
+    /// (1047, not 1049: that would also restore a stale saved cursor) and
+    /// clears the kitty keyboard stacks of both screens.
+    static let terminalReset =
+        #"\033[?9;1000;1002;1003;1004;1005;1006;1015;1016;1l\033[?25h\033[>4m\033[<99u\033[?1047l\033[<99u"#
 
     #if DEBUG
     /// Test instances only (WAITLIGHT_FAKE_SSH=1): every server is this Mac,
