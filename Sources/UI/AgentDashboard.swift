@@ -8,7 +8,12 @@ struct AgentEntry: Identifiable {
     let agent: PaneAgent
 
     var id: String { pane.terminal.paneID }
-    var directory: String { pane.terminal.currentDirectory ?? session.directory }
+    /// A remote task's folder is on the server (`RemoteRef.directory`). The
+    /// pane's own directory is the local shell that is running ssh.
+    var directory: String {
+        if let path = session.remote?.directory, !path.isEmpty { return path }
+        return pane.terminal.currentDirectory ?? session.directory
+    }
 
     /// The session's name when the agent is all there is to it, else the
     /// agent's own title (its current task, or its name).
@@ -18,6 +23,9 @@ struct AgentEntry: Identifiable {
     }
 
     var state: AgentDashboardState {
+        // Disconnected: the pty is a local shell again. Don't keep the row
+        // under 运行中 / 等你, or a reply would be offered for a dead ssh.
+        if session.isDisconnected { return .idle }
         switch agent.activity {
         case .waiting: return .waiting
         case .working: return .working
@@ -131,10 +139,10 @@ struct AgentDashboard: View {
                     if let entry = workspace.agentEntries.first(where: { ids.contains($0.id) }) {
                         Button("打开") { open(entry) }
                         Button(entry.session.pinned ? "取消置顶" : "置顶") { workspace.togglePinned(entry.session) }
-                        if entry.agent.activity == .working {
+                        if entry.agent.activity == .working, !entry.session.isDisconnected {
                             Button("停止这一轮") { entry.session.interrupt(entry.pane) }
                         }
-                        if entry.agent.activity == .exited {
+                        if entry.session.remote == nil, entry.agent.activity == .exited {
                             Button("重新启动 \(entry.agent.kind.name)") {
                                 workspace.restartAgent(entry.session, pane: entry.pane)
                             }
@@ -593,7 +601,7 @@ private struct AgentDashboardRow: View {
     }
 
     @ViewBuilder private var stateIcon: some View {
-        switch entry.agent.activity {
+        switch entry.session.isDisconnected ? AgentActivity.ready : entry.agent.activity {
         case .waiting:
             PulsingDot(color: .orange, size: 7)
         case .working:
@@ -608,11 +616,13 @@ private struct AgentDashboardRow: View {
 
     /// What it is waiting for, if it said; else the state in a word.
     private var detail: String {
+        if entry.session.isDisconnected { return "已断开" }
         if case .waiting(let message?) = entry.agent.activity { return message }
         return entry.agent.activity.label ?? ""
     }
 
     private var detailColor: Color {
+        if entry.session.isDisconnected { return .secondary }
         switch entry.agent.activity {
         case .waiting: return .orange
         case .working: return .blue
@@ -649,8 +659,15 @@ private struct AgentPeek: View {
     ]
 
     private var isWaiting: Bool {
+        if entry.session.isDisconnected { return false }
         if case .waiting = entry.agent.activity { return true }
         return false
+    }
+
+    /// What decides whether the preview keeps copying the viewport.
+    private struct PeekWatch: Equatable {
+        var disconnected: Bool
+        var activity: AgentActivity
     }
 
     var body: some View {
@@ -661,11 +678,11 @@ private struct AgentPeek: View {
                 Text(entry.directory.abbreviatingHome)
                     .foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                 Spacer()
-                if entry.agent.activity == .working {
+                if entry.agent.activity == .working, !entry.session.isDisconnected {
                     Button("停止") { entry.session.interrupt(entry.pane) }
                         .help("停止这一轮（向它发送 Esc）")
                 }
-                if entry.agent.activity == .exited {
+                if entry.session.remote == nil, entry.agent.activity == .exited {
                     Button("重新启动") { workspace.restartAgent(entry.session, pane: entry.pane) }
                 }
                 Button("打开", action: open)
@@ -685,7 +702,7 @@ private struct AgentPeek: View {
                     TextField("回复 \(entry.agent.kind.name)，回车发送", text: $reply)
                         .textFieldStyle(.plain)
                         .onSubmit(send)
-                        .disabled(entry.agent.activity == .exited)
+                        .disabled(entry.agent.activity == .exited || entry.session.isDisconnected)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -702,11 +719,21 @@ private struct AgentPeek: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        // The terminal keeps changing while you look at it.
-        .task {
+        // One copy on selection. Keep copying only while the agent is working
+        // or waiting; an idle viewport does not change, and each copy asks
+        // libghostty for the whole screen.
+        .task(id: PeekWatch(disconnected: entry.session.isDisconnected, activity: entry.agent.activity)) {
+            let busy = !entry.session.isDisconnected && entry.agent.activity.isBusy
+            func capture() {
+                let next = Self.tail(entry.pane.terminal.visibleText())
+                if next != lines { lines = next }
+            }
+            capture()
+            guard busy else { return }
             while !Task.isCancelled {
-                lines = Self.tail(entry.pane.terminal.visibleText())
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                capture()
             }
         }
     }

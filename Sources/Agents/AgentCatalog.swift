@@ -1,6 +1,5 @@
-import Foundation
 import Combine
-import AppKit
+import Foundation
 
 /// The agents Waitlight knows: built-in presets plus your own, with your
 /// edits layered on top. Stored in agents.json next to workspace.json.
@@ -12,21 +11,17 @@ final class AgentCatalog: ObservableObject {
     @Published private(set) var detecting = false
 
     private var url: URL { AppPaths.support.appendingPathComponent("agents.json") }
-    private var lastDetection = Date.distantPast
-    private var activation: AnyCancellable?
+    /// Last `executable → path` lookup. Empty string means we looked and it
+    /// was not on PATH. Missing file means we have never looked.
+    private var pathsURL: URL { AppPaths.support.appendingPathComponent("agent-paths.json") }
     /// Asked to detect again while a lookup was running (e.g. an agent was saved).
     private var detectAgain = false
 
     init() {
         load()
-        detectInstalled()
-        // Installed a CLI in another window? Pick it up when you come back,
-        // without spawning a login shell on every app switch.
-        activation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .sink { [weak self] _ in
-                guard let self, Date().timeIntervalSince(self.lastDetection) > 60 else { return }
-                self.detectInstalled()
-            }
+        // A remembered result fills the menus without a login shell. The first
+        // launch (no file yet) still has to ask the shell.
+        if !loadPaths() { detectInstalled() }
     }
 
     /// Not hidden by you (installed or not): what 管理 Agent lists first.
@@ -117,18 +112,23 @@ final class AgentCatalog: ObservableObject {
 
     /// Ask the user's login shell where each agent's executable lives —
     /// PATH set up in .zshrc / .bash_profile (nvm, ~/.local/bin…) included.
+    /// Not run when you come back to the app: that shell can take seconds,
+    /// and 管理 Agent already has 重新检测. A successful lookup is written to
+    /// agent-paths.json so the next launch can skip it.
     func detectInstalled() {
         let names = Array(Set(agents.compactMap(\.executable))).sorted()
         guard !names.isEmpty else { return }
         if detecting { detectAgain = true; return }
         detecting = true
-        lastDetection = Date()
         Task.detached {
             let result = Self.lookup(names)
             await MainActor.run {
                 // nil = the shell couldn't answer; keep what we knew rather than
                 // marking every agent as missing.
-                if let result { self.installed = result }
+                if let result {
+                    self.installed = result
+                    self.storePaths(result)
+                }
                 self.detecting = false
                 if self.detectAgain {
                     self.detectAgain = false
@@ -136,6 +136,23 @@ final class AgentCatalog: ObservableObject {
                 }
             }
         }
+    }
+
+    /// True when a previous lookup was on disk.
+    private func loadPaths() -> Bool {
+        guard let data = try? Data(contentsOf: pathsURL),
+              let saved = try? JSONDecoder().decode([String: String].self, from: data) else { return false }
+        // Empty string is "looked up, not on PATH". The key has to stay:
+        // a missing key means we have not looked yet.
+        installed = saved.mapValues { $0.isEmpty ? String?.none : $0 }
+        return true
+    }
+
+    private func storePaths(_ found: [String: String?]) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let saved = found.mapValues { $0 ?? "" }
+        if let data = try? enc.encode(saved) { try? data.write(to: pathsURL, options: .atomic) }
     }
 
     nonisolated private static func lookup(_ names: [String]) -> [String: String?]? {

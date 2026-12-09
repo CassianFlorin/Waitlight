@@ -33,7 +33,7 @@ struct AgentManagerView: View {
                     } header: {
                         Text("未安装")
                     } footer: {
-                        Text("在登录 shell 的 PATH 上找不到。装好后回到 Waitlight 会自动重新检测，也可以点“重新检测”。")
+                        Text("在登录 shell 的 PATH 上找不到。装好后点「重新检测」。上次的结果会留着，再次打开不会为了这个再起一次登录 shell。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
