@@ -963,21 +963,31 @@ final class Workspace: ObservableObject {
 
     /// A session changed and the workspace hasn't re-published it yet.
     private var sessionChangePending = false
+    /// Chrome at the start of the current burst. Compared after the burst so
+    /// a spinning terminal title does not republish the workspace.
+    private var sessionChromeAtBurst: [SessionChrome] = []
 
-    /// Everything that watches the workspace (sidebar, Agent 总览, toolbar,
-    /// Dock badge, saving) hears about session changes at most every 0.1 s.
-    /// Busy agents change state and title many times a second; re-rendering
-    /// the whole window for each one is most of what an idle Waitlight costs.
-    /// Views that show one session observe it directly and stay immediate.
+    /// Sidebar rows observe their session and update immediately. Everything
+    /// else (Agent 总览, Dock badge, saving) hears about session changes at
+    /// most every 0.1 s, and the workspace itself only republishes when
+    /// something those screens are built from actually changed.
+    ///
+    /// Agents animate the terminal title while they print. Republishing the
+    /// workspace for each frame rebuilds the toolbar's 新建会话 menu, so its
+    /// folder submenu never opens.
     private func sessionDidChange() {
         guard !sessionChangePending else { return }
         sessionChangePending = true
+        sessionChromeAtBurst = sessions.map(SessionChrome.init)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self else { return }
             self.sessionChangePending = false
-            self.objectWillChange.send()
+            let chrome = self.sessions.map(SessionChrome.init)
             self.updateDockBadge()
             self.schedulePersist()
+            if chrome != self.sessionChromeAtBurst {
+                self.objectWillChange.send()
+            }
         }
     }
 
@@ -996,6 +1006,34 @@ final class Workspace: ObservableObject {
         let label = n > 0 ? "\(n)" : nil
         // Each assignment is a round trip to the Dock, even with the same value.
         if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
+    }
+}
+
+/// What workspace-level screens rebuild from. The terminal title is left out:
+/// agents spin it while printing, and pushing that up here closes the
+/// 新建会话 menu. Sidebar rows read the title off the session themselves.
+private struct SessionChrome: Equatable {
+    var id: AgentSession.ID
+    var status: SessionStatus
+    var group: String?
+    var directory: String
+    var customName: String?
+    var pinned: Bool
+    var worktree: WorktreeRef?
+    var git: GitSnapshot?
+    var activities: [AgentActivity]
+
+    @MainActor
+    init(_ session: AgentSession) {
+        id = session.id
+        status = session.status
+        group = session.group
+        directory = session.directory
+        customName = session.customName
+        pinned = session.pinned
+        worktree = session.worktree
+        git = session.git
+        activities = session.panes.map { $0.agent?.activity ?? .none }
     }
 }
 
