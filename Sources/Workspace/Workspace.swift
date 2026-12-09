@@ -1023,6 +1023,7 @@ private struct SessionChrome: Equatable {
     var git: GitSnapshot?
     var activities: [AgentActivity]
 
+    @MainActor
     init(_ session: AgentSession) {
         id = session.id
         status = session.status
