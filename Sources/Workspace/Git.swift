@@ -53,11 +53,7 @@ enum Git {
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = ["-C", dir] + args
         p.standardInput = FileHandle.nullDevice
-        var env = ProcessInfo.processInfo.environment
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        // Looking must never take index.lock from under an agent that is committing.
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        p.environment = env
+        p.environment = environment
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -96,31 +92,137 @@ enum Git {
     /// Branch, files changed, lines added and removed in `dir`. With `base`,
     /// counted from where the branch left it, so the agent's commits count
     /// too; else against HEAD. New files count in full.
+    /// One process: several `git` invocations were most of the cost when every
+    /// session refreshed on coming back to Waitlight.
     static func snapshot(of dir: String, base: String?) -> GitSnapshot? {
-        guard let branch = branch(in: dir) else { return nil }
-        var snap = GitSnapshot(branch: branch)
-        var from = "HEAD"
-        if let base, let fork = try? run(["merge-base", base, "HEAD"], in: dir), !fork.isEmpty { from = fork }
-        if let numstat = try? run(["diff", "--numstat", "--no-renames", from], in: dir) {
-            for line in numstat.split(separator: "\n") {
-                let cols = line.split(separator: "\t", maxSplits: 2)
-                guard cols.count == 3 else { continue }
-                snap.files += 1
-                snap.added += Int(cols[0]) ?? 0     // "-" for binary files
-                snap.removed += Int(cols[1]) ?? 0
-            }
+        guard let exe = executable else { return nil }
+        guard let text = runShell(snapshotScript(git: exe, dir: dir, base: base)) else { return nil }
+        return parseSnapshot(text, dir: dir)
+    }
+
+    /// Record separator between the branch header, numstat, untracked paths
+    /// and the toplevel. It does not occur in a path or a diff line.
+    private static let sectionMark = "\u{1e}"
+
+    private static func snapshotScript(git: String, dir: String, base: String?) -> String {
+        let g = SSH.quote(git)
+        let d = SSH.quote(dir)
+        let baseStep: String
+        if let base {
+            baseStep = """
+            fork=$(\(g) -C \(d) merge-base \(SSH.quote(base)) HEAD 2>/dev/null)
+            if [ -n "$fork" ]; then from=$fork; fi
+            """
+        } else {
+            baseStep = ":"
         }
-        if let untracked = try? run(["ls-files", "--others", "--exclude-standard"], in: dir) {
-            let top = checkoutRoot(of: dir) ?? dir
-            for path in untracked.split(separator: "\n").prefix(500) {
-                snap.files += 1
-                snap.added += lineCount(of: (top as NSString).appendingPathComponent(String(path)))
-            }
+        // No `set -e`: `git diff` exits 1 when there are changes.
+        return """
+        branch=$(\(g) -C \(d) rev-parse --abbrev-ref HEAD 2>/dev/null) || exit 2
+        printf '@branch %s\\n' "$branch"
+        if [ "$branch" = HEAD ]; then
+          printf '@short %s\\n' "$(\(g) -C \(d) rev-parse --short HEAD 2>/dev/null)"
+        fi
+        from=HEAD
+        \(baseStep)
+        printf '\(sectionMark)numstat\\n'
+        \(g) -C \(d) diff --numstat --no-renames "$from" 2>/dev/null
+        printf '\(sectionMark)files\\n'
+        \(g) -C \(d) ls-files --others --exclude-standard 2>/dev/null
+        printf '\(sectionMark)top\\n'
+        \(g) -C \(d) rev-parse --show-toplevel 2>/dev/null
+        exit 0
+        """
+    }
+
+    private static func parseSnapshot(_ text: String, dir: String) -> GitSnapshot? {
+        let parts = text.components(separatedBy: sectionMark)
+        guard let head = parts.first else { return nil }
+        guard var name = headerField("@branch ", in: head), !name.isEmpty else { return nil }
+        if name == "HEAD" {
+            guard let short = headerField("@short ", in: head), !short.isEmpty else { return nil }
+            name = short
+        }
+        var snap = GitSnapshot(branch: name)
+        let numstat = section(parts, label: "numstat")
+        for line in numstat.split(separator: "\n") {
+            let cols = line.split(separator: "\t", maxSplits: 2)
+            guard cols.count == 3 else { continue }
+            snap.files += 1
+            snap.added += Int(cols[0]) ?? 0     // "-" for binary files
+            snap.removed += Int(cols[1]) ?? 0
+        }
+        let listed = section(parts, label: "files")
+        let top = section(parts, label: "top").trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = top.isEmpty ? dir : top
+        for path in listed.split(separator: "\n").prefix(500) {
+            snap.files += 1
+            snap.added += lineCount(of: (root as NSString).appendingPathComponent(String(path)))
         }
         return snap
     }
 
+    private static func headerField(_ prefix: String, in head: String) -> String? {
+        for line in head.split(separator: "\n") where line.hasPrefix(prefix) {
+            return String(line.dropFirst(prefix.count))
+        }
+        return nil
+    }
+
+    private static func section(_ parts: [String], label: String) -> String {
+        let prefix = label + "\n"
+        guard let part = parts.first(where: { $0.hasPrefix(prefix) }) else { return "" }
+        return String(part.dropFirst(prefix.count))
+    }
+
+    /// stdout of a shell script, nil if it did not exit 0. Same git env as `run`.
+    private static func runShell(_ script: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script]
+        p.standardInput = FileHandle.nullDevice
+        p.environment = environment
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Looking must never take index.lock from under an agent that is committing.
+    private static var environment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        return env
+    }
+
+    private static let lineCacheLock = NSLock()
+    /// path → (mtime, size, line count). A second refresh of an unchanged
+    /// untracked file does not read it again. Process-local.
+    private static var lineCache: [String: (mtime: TimeInterval, size: Int64, lines: Int)] = [:]
+
     private static func lineCount(of path: String) -> Int {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        lineCacheLock.lock()
+        if let hit = lineCache[path], hit.mtime == mtime, hit.size == size {
+            lineCacheLock.unlock()
+            return hit.lines
+        }
+        lineCacheLock.unlock()
+        let lines = uncachedLineCount(of: path)
+        lineCacheLock.lock()
+        lineCache[path] = (mtime, size, lines)
+        lineCacheLock.unlock()
+        return lines
+    }
+
+    private static func uncachedLineCount(of path: String) -> Int {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               (attrs[.size] as? Int ?? 0) < 1_000_000,
               let data = FileManager.default.contents(atPath: path),

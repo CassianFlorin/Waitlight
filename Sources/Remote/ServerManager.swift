@@ -140,7 +140,7 @@ struct ServerManagerView: View {
             .labelsHidden()
             .fixedSize()
             Spacer()
-            Button("重新读取 ssh config") { workspace.reloadSSHConfig() }
+            Button("重新读取 ssh config") { workspace.reloadSSHConfig(force: true) }
                 .help("重新读取 ~/.ssh/config（只读，不会修改它）")
             Button("添加服务器…") { editing = RemoteHost.new() }
             Button("完成") { dismiss() }

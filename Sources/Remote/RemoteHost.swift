@@ -247,9 +247,43 @@ struct SSHDestination: Equatable {
 /// Reads Host aliases out of ~/.ssh/config (following Include), so hosts you
 /// already configured show up without retyping anything.
 enum SSHConfigReader {
+    /// One config file we actually read. The destination cache is valid while
+    /// every stamp still matches: `Match exec` can change a result without
+    /// touching the file, and 重新读取 ssh config is the way out of that.
+    struct Stamp: Equatable {
+        var path: String
+        var modified: TimeInterval
+        var bytes: Int64
+    }
+
+    struct Loaded {
+        var aliases: [String]
+        var fingerprint: [Stamp]
+    }
+
+    private static let cacheLock = NSLock()
+    private static var destinationCache: (fingerprint: [Stamp], names: [String], value: [String: SSHDestination])?
+
     /// Resolve aliases with `ssh -G` (OpenSSH's own reading of the config,
     /// Match blocks and all). Blocking; a few ms per alias. No connection is made.
-    static func destinations(_ aliases: [String]) -> [String: SSHDestination] {
+    /// Same files and same names reuse the last answer and start no `ssh`.
+    static func destinations(_ aliases: [String], fingerprint: [Stamp], force: Bool) -> [String: SSHDestination] {
+        let names = Array(Set(aliases)).sorted()
+        cacheLock.lock()
+        if !force, let destinationCache, destinationCache.fingerprint == fingerprint, destinationCache.names == names {
+            let value = destinationCache.value
+            cacheLock.unlock()
+            return value
+        }
+        cacheLock.unlock()
+        let value = resolve(names)
+        cacheLock.lock()
+        destinationCache = (fingerprint, names, value)
+        cacheLock.unlock()
+        return value
+    }
+
+    private static func resolve(_ aliases: [String]) -> [String: SSHDestination] {
         var out: [String: SSHDestination] = [:]
         for alias in aliases {
             let p = Process()
@@ -279,19 +313,23 @@ enum SSHConfigReader {
         return out
     }
 
-    static func aliases() -> [String] {
+    static func load() -> Loaded {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var seen = Set<String>()
         var out: [String] = []
         var visited = Set<String>()
-        read(home.appendingPathComponent(".ssh/config"), into: &out, seen: &seen, visited: &visited)
-        return out
+        var fingerprint: [Stamp] = []
+        read(home.appendingPathComponent(".ssh/config"), into: &out, seen: &seen, visited: &visited,
+             fingerprint: &fingerprint)
+        return Loaded(aliases: out, fingerprint: fingerprint)
     }
 
-    private static func read(_ file: URL, into out: inout [String], seen: inout Set<String>, visited: inout Set<String>) {
+    private static func read(_ file: URL, into out: inout [String], seen: inout Set<String>, visited: inout Set<String>,
+                             fingerprint: inout [Stamp]) {
         let path = file.standardizedFileURL.path
         guard !visited.contains(path), let text = try? String(contentsOf: file, encoding: .utf8) else { return }
         visited.insert(path)
+        fingerprint.append(stamp(path))
         let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
 
         for raw in text.components(separatedBy: .newlines) {
@@ -312,10 +350,19 @@ enum SSHConfigReader {
                 for pattern in value.split(separator: " ").map(String.init) {
                     let expanded = (pattern as NSString).expandingTildeInPath
                     let full = expanded.hasPrefix("/") ? expanded : sshDir.appendingPathComponent(expanded).path
-                    for f in glob(full) { read(URL(fileURLWithPath: f), into: &out, seen: &seen, visited: &visited) }
+                    for f in glob(full) {
+                        read(URL(fileURLWithPath: f), into: &out, seen: &seen, visited: &visited, fingerprint: &fingerprint)
+                    }
                 }
             }
         }
+    }
+
+    private static func stamp(_ path: String) -> Stamp {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return Stamp(path: path, modified: modified, bytes: bytes)
     }
 
     private static func glob(_ pattern: String) -> [String] {

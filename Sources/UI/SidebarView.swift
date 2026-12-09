@@ -217,7 +217,7 @@ struct SessionRow: View {
 
     private var agentBody: some View {
         HStack(spacing: 8) {
-            Image(systemName: session.kind.symbol)
+            Image(systemName: symbol)
                 .frame(width: 18)
                 .foregroundStyle(needsYou ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
                 .symbolEffect(.bounce, value: nudge)
@@ -248,7 +248,7 @@ struct SessionRow: View {
                 }
             }
             Spacer(minLength: 4)
-            if !listsAgents, session.activity == .exited, let pane = session.agentPanes.first {
+            if session.remote == nil, !listsAgents, session.activity == .exited, let pane = session.agentPanes.first {
                 RestartAgentButton(session: session, pane: pane)
             } else if session.isDisconnected {
                 Button { workspace.reconnect(session) } label: {
@@ -271,6 +271,14 @@ struct SessionRow: View {
     /// row itself. Anything else gets a line per agent.
     private var listsAgents: Bool {
         !session.agentPanes.isEmpty && !session.hasOnlyPrimaryAgent
+    }
+
+    /// A remote task's row wears the agent's icon. The session kind stays SSH.
+    private var symbol: String {
+        if session.remote != nil, session.hasOnlyPrimaryAgent, let agent = session.agentPanes.first?.agent {
+            return agent.kind.symbol
+        }
+        return session.kind.symbol
     }
 
     private var helpText: String {

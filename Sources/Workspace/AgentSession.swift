@@ -139,10 +139,13 @@ final class AgentSession: ObservableObject, Identifiable {
         agentPanes.compactMap { $0.agent?.activity }.max { $0.urgency < $1.urgency } ?? .none
     }
     /// True when the only agent is the one the session was opened with, so
-    /// the sidebar row can speak for it without listing agents.
+    /// the sidebar row can speak for it without listing agents. A remote
+    /// session's kind stays SSH; its one dispatched agent still counts.
     var hasOnlyPrimaryAgent: Bool {
         let agents = agentPanes
-        return agents.count == 1 && agents[0].isPrimary && agents[0].agent?.kind.id == kind.id
+        guard agents.count == 1, agents[0].isPrimary else { return false }
+        if remote != nil { return true }
+        return agents[0].agent?.kind.id == kind.id
     }
 
     /// Set for SSH sessions.
@@ -205,15 +208,19 @@ final class AgentSession: ObservableObject, Identifiable {
     var panes: [PaneView] { root.leaves }
 
     /// - Parameters:
-    ///   - agent: the agent started in the first pane.
+    ///   - agent: the agent started in the first pane. On a remote session this
+    ///     is only tracked: the command already went to tmux via `firstInput`.
     ///   - restoreAgent: for a restored layout, the agent to start in another pane, if it had one.
     ///   - startCommand: a plain command typed into the first pane (no agent).
-    ///   - connectCommand: for SSH sessions, the ssh line typed into the first pane.
+    ///   - connectCommand: for SSH sessions, the ssh line stored for reconnect.
+    ///     It must not include a task's start line, or reconnect would send the prompt again.
+    ///   - firstInput: typed once, when the pane is created. Nil types `connectCommand`.
     init(kind: AgentKind, directory: String, customName: String? = nil, group: String? = nil,
          layout: PaneNode.Layout? = nil, agent: AgentLaunch? = nil,
          restoreAgent: ((PaneNode.Layout) -> AgentLaunch?)? = nil, startCommand: String? = nil,
          remote: RemoteRef? = nil, remoteName: String? = nil,
-         remoteLabel: String? = nil, connectCommand: String? = nil, worktree: WorktreeRef? = nil) {
+         remoteLabel: String? = nil, connectCommand: String? = nil, firstInput: String? = nil,
+         worktree: WorktreeRef? = nil) {
         self.kind = kind
         self.directory = directory
         self.worktree = worktree
@@ -225,10 +232,11 @@ final class AgentSession: ObservableObject, Identifiable {
         self.remoteLabel = remoteLabel
         self.connectCommand = connectCommand
 
-        // Agents run locally; an SSH session's first pane is the connection.
-        let primaryAgent = remote == nil ? agent : nil
-        let primary = Self.makePane(input: connectCommand ?? primaryAgent?.line ?? startCommand,
-                                    directory: directory, isPrimary: true, agent: primaryAgent)
+        // A remote pane's typed line is ssh. The agent, when we dispatched
+        // one, is remembered on the pane and is not typed again on restore.
+        let typedLine = remote == nil ? agent?.line : nil
+        let primary = Self.makePane(input: firstInput ?? connectCommand ?? typedLine ?? startCommand,
+                                    directory: directory, isPrimary: true, agent: agent)
         if let layout {
             var usedPrimary = false
             root = PaneNode.restore(layout) { l in
@@ -500,6 +508,8 @@ final class AgentSession: ObservableObject, Identifiable {
     /// Answer the agent in `pane` without going to it: paste the text, then Return.
     func send(_ text: String, to pane: PaneView) {
         guard root.find(pane) != nil, !text.isEmpty else { return }
+        // ssh has exited: the pane is a local shell, and this text would run there.
+        guard remote == nil || !isDisconnected else { return }
         pane.terminal.insertPasteText(text)
         // A TUI takes a moment to take in a paste; Return right behind it can get lost.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak pane] in pane?.terminal.typeText("\r") }
@@ -513,6 +523,7 @@ final class AgentSession: ObservableObject, Identifiable {
     /// a digit to pick an option of a prompt, Return, Escape.
     func press(_ keys: String, in pane: PaneView) {
         guard root.find(pane) != nil else { return }
+        guard remote == nil || !isDisconnected else { return }
         pane.terminal.typeText(keys)
     }
 
@@ -536,6 +547,9 @@ final class AgentSession: ObservableObject, Identifiable {
     /// Codex can't be given an id up front: watch its session folder for the
     /// conversation started in this pane after launch.
     private func discoverCodexSession(_ pane: PaneView) {
+        // Codex's session files live on this Mac. A remote Codex writes them
+        // on the server; watching the local folder would claim the wrong id.
+        guard remote == nil else { return }
         guard let agent = pane.agent, agent.kind.history == .codex, agent.conversationID == nil else { return }
         agent.discovery?.cancel()
         let dir = pane.terminal.currentDirectory ?? directory, since = Date()

@@ -123,9 +123,12 @@ final class Workspace: ObservableObject {
             if let ref = s.remote {
                 // Reconnect and re-attach: this is what "restore" means for servers.
                 if let host = hosts.first(where: { $0.id == ref.hostID }) {
+                    // The pane remembers which agent we dispatched. Do not relaunch
+                    // it: that would type a command into the local shell. tmux still
+                    // has the process; attaching is the whole restore.
                     let session = makeRemoteSession(host, sessionName: ref.sessionName, customName: s.customName,
                                                     group: s.group, layout: s.layout, directory: ref.directory,
-                                                    worktree: s.worktree)
+                                                    worktree: s.worktree, agent: trackedRemoteAgent(in: s.layout))
                     add(session, select: false)
                 }
                 continue
@@ -347,7 +350,10 @@ final class Workspace: ObservableObject {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, kind.canTakePrompt else { return nil }
         // No hooks: they would run this Mac's Waitlight, which isn't there.
-        guard let line = kind.newConversation(prompt: text).line else { return nil }
+        // Status comes from the terminal signals that already travel over ssh.
+        let started = kind.newConversation(prompt: text)
+        guard let line = started.line else { return nil }
+        let launch = AgentLaunch(kind: kind, line: line, conversationID: started.conversationID, startsWorking: true)
         let probe = try await RemoteGit.probe(host, directory: directory)
         var worktree: WorktreeRef?
         var note: String?
@@ -365,7 +371,7 @@ final class Workspace: ObservableObject {
         let session = makeRemoteSession(host, sessionName: name,
                                         customName: text.count > 40 ? String(text.prefix(40)) + "…" : text,
                                         directory: worktree?.path ?? probe.directory, startLine: line,
-                                        worktree: worktree)
+                                        worktree: worktree, agent: launch)
         session.setupNote = note
         add(session, select: false)
         rememberRemote(RemoteFolder(hostID: host.id, path: directory))
@@ -484,14 +490,17 @@ final class Workspace: ObservableObject {
 
     // MARK: Remote
 
-    func reloadSSHConfig() {
+    /// `force` reruns `ssh -G` even when the config files have not changed
+    /// (the 重新读取 button). A `Match exec` result can change without a write.
+    func reloadSSHConfig(force: Bool = false) {
+        let loaded = SSHConfigReader.load()
         let saved = Set(hosts.map(\.host))
         let hidden = hostStore.hiddenAliases()
-        let all = SSHConfigReader.aliases().filter { !saved.contains($0) }
+        let all = loaded.aliases.filter { !saved.contains($0) }
         sshConfigAliases = all.filter { !hidden.contains($0) }
         hiddenSSHConfigAliases = all.filter { hidden.contains($0) }
         shownGitAliases = hostStore.shownAliases()
-        resolveSSHDestinations(all + hosts.map(\.host))
+        resolveSSHDestinations(all + hosts.map(\.host), fingerprint: loaded.fingerprint, force: force)
     }
 
     // MARK: Servers in the sidebar
@@ -510,10 +519,12 @@ final class Workspace: ObservableObject {
         case failed(String)
     }
 
-    private func resolveSSHDestinations(_ names: [String]) {
+    private func resolveSSHDestinations(_ names: [String], fingerprint: [SSHConfigReader.Stamp], force: Bool) {
         let unique = Array(Set(names))
         Task { [weak self] in
-            let found = await Task.detached(priority: .utility) { SSHConfigReader.destinations(unique) }.value
+            let found = await Task.detached(priority: .utility) {
+                SSHConfigReader.destinations(unique, fingerprint: fingerprint, force: force)
+            }.value
             guard let self, self.sshDestinations != found else { return }
             self.sshDestinations = found
         }
@@ -703,20 +714,33 @@ final class Workspace: ObservableObject {
 
     /// - Parameters:
     ///   - directory: where on the server to work, if not the host's folder.
-    ///   - startLine: run first in a new tmux session (a task's agent).
+    ///   - startLine: run first in a new tmux session (a task's agent). Typed
+    ///     once. The line stored for reconnect does not include it.
+    ///   - agent: tracked on the pane so the sidebar and 总览 can see it. Not
+    ///     typed locally; `startLine` already carries the command.
     private func makeRemoteSession(_ host: RemoteHost, sessionName: String?, customName: String? = nil,
                                    group: String? = nil, layout: PaneNode.Layout? = nil,
                                    directory: String? = nil, startLine: String? = nil,
-                                   worktree: WorktreeRef? = nil) -> AgentSession {
+                                   worktree: WorktreeRef? = nil, agent: AgentLaunch? = nil) -> AgentSession {
         let name = host.persistence.usesSessionName ? (sessionName ?? freshSessionName(for: host)) : nil
+        let attach = SSH.commandLine(for: host, sessionName: name, directory: directory)
+        let first = startLine.map { SSH.commandLine(for: host, sessionName: name, directory: directory, startLine: $0) }
         return AgentSession(kind: .ssh, directory: NSHomeDirectory(), customName: customName,
-                            group: group ?? host.group, layout: layout,
+                            group: group ?? host.group, layout: layout, agent: agent,
                             remote: RemoteRef(hostID: host.id, sessionName: name, directory: directory),
                             remoteName: host.name,
                             remoteLabel: label(for: host, sessionName: name),
-                            connectCommand: SSH.commandLine(for: host, sessionName: name,
-                                                            directory: directory, startLine: startLine),
+                            connectCommand: attach, firstInput: first,
                             worktree: worktree)
+    }
+
+    /// The agent a saved remote task was dispatched as. An empty line: restore
+    /// must not type a launch command. Nil for an ordinary ssh session.
+    private func trackedRemoteAgent(in layout: PaneNode.Layout?) -> AgentLaunch? {
+        guard let leaf = layout.flatMap(PaneNode.primaryLeaf(of:)),
+              let id = leaf.agentID, leaf.hadAgent == true,
+              let kind = catalog.agent(id: id), kind.isAgent else { return nil }
+        return AgentLaunch(kind: kind, line: "", conversationID: leaf.conversationID)
     }
 
     /// Open a session on a server. `sessionName` attaches to an existing
