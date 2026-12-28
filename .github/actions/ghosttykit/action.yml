@@ -10,8 +10,14 @@ runs:
       shell: bash
       run: |
         echo "sha=$(git -C vendor/ghostty rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-        # Ghostty declares the Zig it needs in build.zig.zon.
-        zig=$(grep -oE 'minimum_zig_version *= *"[^"]+"' vendor/ghostty/build.zig.zon | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+        # Ghostty declares the minimum Zig in build.zig.zon; resolve the latest
+        # patch release in that major.minor series (e.g. 0.17.1 for 0.17.0) so
+        # CI gets compiler bug fixes without jumping minor versions.
+        min=$(grep -oE 'minimum_zig_version *= *"[^"]+"' vendor/ghostty/build.zig.zon | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+        minor=${min%.*}
+        zig=$(curl -fsSL --retry 3 https://ziglang.org/download/index.json \
+          | python3 -c "import json,sys; p=sys.argv[1]+'.'; vs=[k for k in json.load(sys.stdin) if k.startswith(p) and '-' not in k]; print(max(vs, key=lambda v: tuple(int(x) for x in v.split('.'))) if vs else '')" "$minor" 2>/dev/null || true)
+        zig=${zig:-$min}
         echo "zig=$zig" >> "$GITHUB_OUTPUT"
         echo "Ghostty $(git -C vendor/ghostty rev-parse --short HEAD), Zig $zig"
 
@@ -29,6 +35,7 @@ runs:
       uses: mlugg/setup-zig@v2
       with:
         version: ${{ steps.v.outputs.zig }}
+        use-cache: false
 
     # Xcode 26+ ships the Metal compiler as a separate component; Ghostty's
     # renderer shaders need it.

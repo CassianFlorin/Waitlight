@@ -13,6 +13,9 @@ struct WaitlightApp: App {
         AgentHook.runIfRequested()
         // When ssh runs us as SSH_ASKPASS, answer and exit before any UI.
         Askpass.runIfRequested()
+        // Finish renaming legacy AgentDeck.app bundles (and pinned Dock tiles)
+        // left behind by in-place Sparkle updates before Ghostty or Sparkle start.
+        LegacyBundleMigration.runIfNeeded()
         // libghostty must be initialised before any surface exists.
         GhosttyRuntime.shared.start()
         _workspace = State(initialValue: Workspace())
