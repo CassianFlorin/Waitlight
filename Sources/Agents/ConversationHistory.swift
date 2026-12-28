@@ -20,9 +20,20 @@ struct Conversation: Identifiable, Hashable {
 enum ConversationHistory {
     static let home = FileManager.default.homeDirectoryForCurrentUser
 
+    private static func envDir(_ key: String, fallback: String) -> URL {
+        if let dir = ProcessInfo.processInfo.environment[key], !dir.isEmpty {
+            return URL(fileURLWithPath: (dir as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return home.appendingPathComponent(fallback, isDirectory: true)
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     /// Newest first. Call off the main thread: it reads files.
     static func list(for agent: AgentKind, directory: String, limit: Int = 50) -> [Conversation] {
-        let dir = (directory as NSString).standardizingPath
+        let dir = canonicalPath(directory)
         let items: [Conversation]
         switch agent.history {
         case .claude: items = claude(dir, agentID: agent.id)
@@ -40,7 +51,7 @@ enum ConversationHistory {
 
     static func claudeProjectDir(for directory: String) -> URL {
         let encoded = String(directory.map { $0.isLetter && $0.isASCII || $0.isNumber && $0.isASCII ? $0 : "-" })
-        return home.appendingPathComponent(".claude/projects/\(encoded)")
+        return envDir("CLAUDE_CONFIG_DIR", fallback: ".claude").appendingPathComponent("projects/\(encoded)")
     }
 
     private static func claude(_ dir: String, agentID: String) -> [Conversation] {
@@ -82,7 +93,7 @@ enum ConversationHistory {
 
     // MARK: Codex
 
-    private static var codexRoot: URL { home.appendingPathComponent(".codex/sessions") }
+    private static var codexRoot: URL { envDir("CODEX_HOME", fallback: ".codex").appendingPathComponent("sessions") }
 
     private static func codex(_ dir: String, agentID: String) -> [Conversation] {
         let cutoff = Date().addingTimeInterval(-90 * 86400)
@@ -97,7 +108,7 @@ enum ConversationHistory {
     /// Codex can't be told an id up front, so we find it afterwards.
     /// `excluding`: conversations already claimed by other panes.
     static func findNewCodexSession(directory: String, since: Date, excluding: Set<String> = []) -> String? {
-        let dir = (directory as NSString).standardizingPath
+        let dir = canonicalPath(directory)
         let candidates = codexRollouts(modifiedAfter: since.addingTimeInterval(-5))
             .compactMap { url -> (String, Date)? in
                 guard let meta = codexMeta(url), meta.cwd == dir, !meta.isSubAgent, !excluding.contains(meta.id),
@@ -128,7 +139,7 @@ enum ConversationHistory {
         let src = p["source"]
         let isSub = (src as? [String: Any])?["subagent"] != nil
         let started = (p["timestamp"] as? String).flatMap(parseISO) ?? modified(url)
-        return CodexMeta(id: id, cwd: (cwd as NSString).standardizingPath, started: started, isSubAgent: isSub)
+        return CodexMeta(id: id, cwd: canonicalPath(cwd), started: started, isSubAgent: isSub)
     }
 
     /// The first thing the user actually typed. The CLI logs it as an
@@ -165,9 +176,9 @@ enum ConversationHistory {
     // MARK: Grok
 
     private static func grok(_ dir: String, agentID: String) -> [Conversation] {
-        let root = home.appendingPathComponent(".grok/sessions")
+        let root = envDir("GROK_HOME", fallback: ".grok").appendingPathComponent("sessions")
         guard let folders = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return [] }
-        guard let folder = folders.first(where: { ($0.removingPercentEncoding ?? $0) == dir }) else { return [] }
+        guard let folder = folders.first(where: { canonicalPath($0.removingPercentEncoding ?? $0) == dir }) else { return [] }
         let base = root.appendingPathComponent(folder)
         let ids = (try? FileManager.default.contentsOfDirectory(atPath: base.path)) ?? []
         return ids.compactMap { id in

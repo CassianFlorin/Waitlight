@@ -39,6 +39,7 @@ struct MonitorPanel: View {
                 }
             }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             monitor.workspace = workspace
             monitor.start(kinds: kinds, interval: interval, target: target)

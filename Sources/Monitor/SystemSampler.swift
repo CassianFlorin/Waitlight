@@ -112,6 +112,11 @@ final class SystemSampler: @unchecked Sendable {
     private var lastProcTime: UInt64 = 0
     private var diskSpace: (free: UInt64, capacity: UInt64)?
     private var diskSpaceAge = 0
+    private let hostPort: mach_port_t = mach_host_self()
+
+    deinit {
+        mach_port_deallocate(mach_task_self_, hostPort)
+    }
 
     private let timebase: mach_timebase_info_data_t = {
         var tb = mach_timebase_info_data_t()
@@ -151,7 +156,7 @@ final class SystemSampler: @unchecked Sendable {
         var count: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
-        guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &info, &infoCount) == KERN_SUCCESS,
+        guard host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &count, &info, &infoCount) == KERN_SUCCESS,
               let info else { return nil }
         defer {
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info),
@@ -187,7 +192,7 @@ final class SystemSampler: @unchecked Sendable {
         var size = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
         let ok = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &size)
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &size)
             }
         }
         guard ok == KERN_SUCCESS else { return nil }
@@ -244,9 +249,9 @@ final class SystemSampler: @unchecked Sendable {
         }
         let now = nowNanos()
         defer { lastNet = (inBytes, outBytes, now) }
-        guard let (pi, po, pt) = lastNet, now > pt else { return nil }
+        guard let (pi, po, pt) = lastNet, now > pt, inBytes >= pi, outBytes >= po else { return nil }
         let secs = Double(now - pt) / 1e9
-        return IORate(a: Double(inBytes &- pi) / secs, b: Double(outBytes &- po) / secs)
+        return IORate(a: Double(inBytes - pi) / secs, b: Double(outBytes - po) / secs)
     }
 
     // MARK: Disk
@@ -269,9 +274,9 @@ final class SystemSampler: @unchecked Sendable {
         }
         let now = nowNanos()
         var rate: IORate?
-        if let (pr, pw, pt) = lastDisk, now > pt {
+        if let (pr, pw, pt) = lastDisk, now > pt, read >= pr, write >= pw {
             let secs = Double(now - pt) / 1e9
-            rate = IORate(a: Double(read &- pr) / secs, b: Double(write &- pw) / secs)
+            rate = IORate(a: Double(read - pr) / secs, b: Double(write - pw) / secs)
         }
         lastDisk = (read, write, now)
 
@@ -333,7 +338,9 @@ final class SystemSampler: @unchecked Sendable {
 
         func subtree(_ root: pid_t) -> [pid_t] {
             var out: [pid_t] = [], stack = [root]
+            var visited = Set<pid_t>()
             while let p = stack.popLast() {
+                guard visited.insert(p).inserted else { continue }
                 out.append(p)
                 stack.append(contentsOf: children[p] ?? [])
             }

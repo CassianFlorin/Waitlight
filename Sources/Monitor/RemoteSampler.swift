@@ -59,8 +59,9 @@ enum MonitorScript {
         export LC_ALL=C
         P=$$
         T=$(mktemp -d 2>/dev/null) || { T=/tmp/waitlight-mon.$$; mkdir -p "$T"; }
-        trap 'rm -rf "$T"' EXIT
-        trap 'rm -rf "$T"; exit 0' HUP INT TERM PIPE
+        DP=
+        trap 'rm -rf "$T"; [ -n "$DP" ] && kill "$DP" 2>/dev/null' EXIT
+        trap '[ -n "$DP" ] && kill "$DP" 2>/dev/null; rm -rf "$T"; exit 0' HUP INT TERM PIPE
         docker_loop() {
           # Stops by itself once the sampler is gone (connection dropped).
           while kill -0 $P 2>/dev/null; do
@@ -71,7 +72,7 @@ enum MonitorScript {
               echo @dnone >"$T/d.new"
             fi
             mv -f "$T/d.new" "$T/d"
-            sleep 3
+            sleep 3 & wait $!
           done
         }
         main() {
@@ -79,13 +80,13 @@ enum MonitorScript {
         """
         if system {
             s += """
-              [ -r /proc/stat ] || { echo "@err 目前只支持 Linux 服务器"; exit 1; }
+              [ -r /proc/stat ] || { echo "@err 目前只支持 Linux 服务器"; echo @end; exit 1; }
               echo "@hz $(getconf CLK_TCK 2>/dev/null || echo 100) $(getconf PAGESIZE 2>/dev/null || echo 4096)"
               G=; command -v nvidia-smi >/dev/null 2>&1 && G=1
 
             """
         }
-        if docker { s += "  docker_loop &\n" }
+        if docker { s += "  docker_loop &\n  DP=$!\n" }
         s += "  while :; do\n"
         if system {
             s += """
@@ -123,7 +124,7 @@ enum MonitorScript {
         }
         s += """
             echo @end || exit 0
-            sleep \(Int(max(interval, 1)))
+            sleep \(Int(max(interval, 1))) & wait $!
           done
         }
         main </dev/null
@@ -142,7 +143,11 @@ final class ScriptStream: @unchecked Sendable {
     private var buffer = Data()
     private var block: [String] = []
     private var stderrTail = ""
-    private var stopped = false
+    private let stopLock = NSLock()
+    private var _stopped = false
+    private var isStopped: Bool { stopLock.lock(); defer { stopLock.unlock() }; return _stopped }
+    private var outHandle: FileHandle?
+    private var errHandle: FileHandle?
     var onBlock: (([String]) -> Void)?
     /// Exited on its own (connection lost, auth failed…), with stderr's tail.
     var onExit: ((String) -> Void)?
@@ -171,12 +176,23 @@ final class ScriptStream: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
+        outHandle = output.fileHandleForReading
+        errHandle = errors.fileHandleForReading
         output.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
+            if data.isEmpty {
+                h.readabilityHandler = nil
+                return
+            }
             self?.queue.async { self?.consume(data) }
         }
         errors.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let text = String(decoding: h.availableData, as: UTF8.self)
+            let data = h.availableData
+            if data.isEmpty {
+                h.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
             self?.queue.async {
                 guard let self else { return }
                 self.stderrTail = String((self.stderrTail + text).suffix(600))
@@ -186,14 +202,20 @@ final class ScriptStream: @unchecked Sendable {
             output.fileHandleForReading.readabilityHandler = nil
             errors.fileHandleForReading.readabilityHandler = nil
             self?.queue.async {
-                guard let self, !self.stopped else { return }
+                guard let self else { return }
+                self.flushTrailingBlock()
+                guard !self.isStopped else { return }
                 self.onExit?(self.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }
         do {
             try process.run()
         } catch {
-            queue.async { self.onExit?(error.localizedDescription) }
+            clearHandlers()
+            queue.async { [weak self] in
+                guard let self, !self.isStopped else { return }
+                self.onExit?(error.localizedDescription)
+            }
             return
         }
         // Close stdin after the script so commands inside it read EOF.
@@ -204,10 +226,32 @@ final class ScriptStream: @unchecked Sendable {
         }
     }
 
+    private func clearHandlers() {
+        outHandle?.readabilityHandler = nil
+        errHandle?.readabilityHandler = nil
+        outHandle = nil
+        errHandle = nil
+    }
+
     func stop() {
-        queue.async { self.stopped = true }
-        stopped = true
+        stopLock.lock()
+        _stopped = true
+        stopLock.unlock()
+        clearHandlers()
         if process.isRunning { process.terminate() }
+    }
+
+    private func flushTrailingBlock() {
+        if !buffer.isEmpty {
+            let line = String(decoding: buffer, as: UTF8.self).trimmingCharacters(in: .newlines)
+            buffer.removeAll(keepingCapacity: false)
+            if !line.isEmpty, line != "@end" { block.append(line) }
+        }
+        if !block.isEmpty {
+            let b = block
+            block = []
+            if !isStopped { onBlock?(b) }
+        }
     }
 
     private func consume(_ data: Data) {
@@ -219,7 +263,7 @@ final class ScriptStream: @unchecked Sendable {
             if line == "@end" {
                 let b = block
                 block = []
-                if !stopped { onBlock?(b) }
+                if !isStopped { onBlock?(b) }
             } else {
                 block.append(line)
                 if block.count > 20000 { block.removeFirst(block.count - 20000) }
@@ -307,7 +351,7 @@ final class RemoteParser {
             if inDocker {
                 if line.hasPrefix("@dp ") {
                     let f = line.dropFirst(4).split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
-                    if f.count == 5 {
+                    if f.count == 5, DockerControl.isValidContainerID(f[0]) {
                         docker?.containers.append(.init(id: f[0], name: f[1], image: f[2], state: f[3], status: f[4]))
                     }
                     continue
@@ -397,8 +441,10 @@ final class RemoteParser {
             func usage(_ name: String, _ now: [UInt64]) -> (Double, Double)? {
                 defer { lastCPU[name] = now }
                 guard let before = lastCPU[name], before.count == now.count, now.count >= 4 else { return nil }
-                let d = zip(now, before).map { Double($0 &- $1) }
-                let total = d.reduce(0, +)
+                // Saturating deltas (iowait can step back slightly on multi-core Linux);
+                // sum only the first 8 fields because guest/guest_nice are already in user/nice.
+                let d = zip(now, before).map { $0 >= $1 ? Double($0 - $1) : 0 }
+                let total = d.prefix(8).reduce(0, +)
                 guard total > 0 else { return nil }
                 // user nice system idle iowait irq softirq steal …
                 let user = d[0] + d[1]
@@ -427,8 +473,8 @@ final class RemoteParser {
         }
 
         if kinds.contains(.network), sawNet {
-            if let (pi, po) = lastNet, let elapsed {
-                r.network = IORate(a: Double(netIn &- pi) / elapsed, b: Double(netOut &- po) / elapsed)
+            if let (pi, po) = lastNet, let elapsed, netIn >= pi, netOut >= po {
+                r.network = IORate(a: Double(netIn - pi) / elapsed, b: Double(netOut - po) / elapsed)
             }
             lastNet = (netIn, netOut)
         }
@@ -440,8 +486,8 @@ final class RemoteParser {
             let main = volumes.first { $0.mount == "/" } ?? volumes.first
             var d = DiskReading(free: main?.free, capacity: main?.capacity)
             d.volumes = volumes
-            if let (pr, pw) = lastDisk, let elapsed {
-                d.rate = IORate(a: Double(diskR &- pr) / elapsed, b: Double(diskW &- pw) / elapsed)
+            if let (pr, pw) = lastDisk, let elapsed, diskR >= pr, diskW >= pw {
+                d.rate = IORate(a: Double(diskR - pr) / elapsed, b: Double(diskW - pw) / elapsed)
             }
             lastDisk = (diskR, diskW)
             r.disk = d
@@ -484,9 +530,13 @@ final class RemoteParser {
 
 /// Container actions, on this Mac or over ssh.
 enum DockerControl {
-    static func run(_ args: [String], on target: MonitorTarget) async -> SSH.ProbeResult {
+    static func isValidContainerID(_ id: String) -> Bool {
+        (12...64).contains(id.count) && id.allSatisfy { $0.isHexDigit }
+    }
+
+    static func run(_ args: [String], on target: MonitorTarget, timeout: TimeInterval = 60) async -> SSH.ProbeResult {
         let command = "docker " + args.map(SSH.quote).joined(separator: " ")
-        if let host = target.host { return await SSH.run(host, command: command, timeout: 60) }
+        if let host = target.host { return await SSH.run(host, command: command, timeout: timeout) }
         return await withCheckedContinuation { cont in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
@@ -495,13 +545,74 @@ enum DockerControl {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
+
+            final class State: @unchecked Sendable {
+                private let lock = NSLock()
+                private var data = Data()
+                private var exited = false
+                private var eof = false
+                private var status: Int32 = -1
+                private var resumed = false
+                var timeoutWork: DispatchWorkItem?
+                func append(_ chunk: Data) { lock.lock(); data.append(chunk); lock.unlock() }
+                func markEOF() -> (Bool, Int32, Data) {
+                    lock.lock(); defer { lock.unlock() }
+                    eof = true
+                    if exited && !resumed { resumed = true; return (true, status, data) }
+                    return (false, 0, Data())
+                }
+                func markExited(_ code: Int32) -> (Bool, Int32, Data) {
+                    lock.lock(); defer { lock.unlock() }
+                    exited = true; status = code
+                    if eof && !resumed { resumed = true; return (true, status, data) }
+                    return (false, 0, Data())
+                }
+                func claimFailure() -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let state = State()
+            let readHandle = pipe.fileHandleForReading
+            let finish: @Sendable (SSH.ProbeResult) -> Void = { r in
+                state.timeoutWork?.cancel()
+                state.timeoutWork = nil
+                readHandle.readabilityHandler = nil
+                cont.resume(returning: r)
+            }
+            readHandle.readabilityHandler = { h in
+                let chunk = h.availableData
+                if chunk.isEmpty {
+                    h.readabilityHandler = nil
+                    let (ready, code, data) = state.markEOF()
+                    if ready { finish(.init(ok: code == 0, output: String(decoding: data, as: UTF8.self))) }
+                } else {
+                    state.append(chunk)
+                }
+            }
             p.terminationHandler = { proc in
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                cont.resume(returning: .init(ok: proc.terminationStatus == 0, output: String(decoding: data, as: UTF8.self)))
+                state.timeoutWork?.cancel()
+                let (ready, code, data) = state.markExited(proc.terminationStatus)
+                if ready { finish(.init(ok: code == 0, output: String(decoding: data, as: UTF8.self))) }
             }
             do { try p.run() } catch {
-                cont.resume(returning: .init(ok: false, output: error.localizedDescription))
+                if state.claimFailure() { finish(.init(ok: false, output: error.localizedDescription)) }
+                return
             }
+            let work = DispatchWorkItem {
+                if p.isRunning {
+                    let pid = p.processIdentifier
+                    p.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                        if p.isRunning { kill(pid, SIGKILL) }
+                    }
+                }
+                if state.claimFailure() { finish(.init(ok: false, output: "超时（\(Int(timeout)) 秒）")) }
+            }
+            state.timeoutWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
         }
     }
 

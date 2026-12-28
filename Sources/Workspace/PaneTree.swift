@@ -119,7 +119,7 @@ final class PaneNode {
         if let kids = layout.children, kids.count == 2 {
             let node = PaneNode()
             node.horizontal = layout.horizontal ?? true
-            node.ratio = CGFloat(layout.ratio ?? 0.5)
+            node.ratio = min(max(CGFloat(layout.ratio ?? 0.5), 0.05), 0.95)
             node.children = kids.map { restore($0, make: make) }
             node.children.forEach { $0.parent = node }
             return node
@@ -177,6 +177,7 @@ final class PaneSplitView: NSView {
             divider.frame = NSRect(x: 0, y: bounds.height - a - thickness, width: bounds.width, height: thickness)
             second.frame = NSRect(x: 0, y: 0, width: bounds.width, height: avail - a)
         }
+        window?.invalidateCursorRects(for: self)
     }
 
     private var grabRect: NSRect { divider.frame.insetBy(dx: horizontal ? -grab : 0, dy: horizontal ? 0 : -grab) }
@@ -197,11 +198,10 @@ final class PaneSplitView: NSView {
         guard dragging, length > 0 else { return }
         let p = convert(event.locationInWindow, from: nil)
         let pos = horizontal ? p.x : bounds.height - p.y
-        let minPane: CGFloat = 60
+        let minPane = min(60, length / 2)
         let clamped = min(max(pos, minPane), length - minPane)
         ratio = clamped / length
         onRatioChange?(ratio)
-        window?.invalidateCursorRects(for: self)
     }
 
     override func mouseUp(with event: NSEvent) { dragging = false }
@@ -209,7 +209,7 @@ final class PaneSplitView: NSView {
     /// Move the divider by `delta` points (positive = right/down).
     func nudge(by delta: CGFloat) {
         guard length > 0 else { return }
-        let minR = 60 / length, maxR = 1 - minR
+        let minR = min(60 / length, 0.5), maxR = 1 - minR
         ratio = min(max(ratio + delta / length, minR), maxR)
         onRatioChange?(ratio)
     }

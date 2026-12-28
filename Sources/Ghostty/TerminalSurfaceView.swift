@@ -22,6 +22,8 @@ final class TerminalSurfaceView: NSView {
     /// Set for a pane whose shell is ssh'd into a server: copies a local file
     /// there and returns its path on the server, or why it couldn't.
     var uploadToServer: ((URL) async -> Result<String, SSH.ProbeError>)?
+    /// Gate for `uploadToServer` (false once SSH exits back to a local shell).
+    var canUploadToServer: () -> Bool = { true }
 
     /// Command waiting to be typed once the shell's prompt is up.
     ///
@@ -91,7 +93,7 @@ final class TerminalSurfaceView: NSView {
     required init?(coder: NSCoder) { fatalError("not supported") }
 
     deinit {
-        occlusionObserver.map(NotificationCenter.default.removeObserver)
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
         if let surface { ghostty_surface_free(surface) }
     }
 
@@ -140,7 +142,7 @@ final class TerminalSurfaceView: NSView {
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok, let surface {
-            ghostty_surface_set_focus(surface, true)
+            ghostty_surface_set_focus(surface, window?.isKeyWindow ?? false)
             onEvent?(.focused)
         }
         return ok
@@ -152,8 +154,8 @@ final class TerminalSurfaceView: NSView {
         return ok
     }
 
-    /// Watches this view's window for being minimised, covered or on another Space.
-    private var occlusionObserver: NSObjectProtocol?
+    /// Watches this view's window for occlusion, display changes, and key status.
+    private var windowObservers: [NSObjectProtocol] = []
 
     /// Tell the renderer whether anyone can see it. Hidden, it stops drawing
     /// and gives back its GPU buffers (most of a surface's memory); they are
@@ -163,24 +165,48 @@ final class TerminalSurfaceView: NSView {
         ghostty_surface_set_occlusion(surface, window?.occlusionState.contains(.visible) ?? false)
     }
 
+    private func syncDisplayID() {
+        guard let surface, let window,
+              let id = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return }
+        ghostty_surface_set_display_id(surface, id.uint32Value)
+    }
+
+    private func syncWindowFocus() {
+        guard let surface else { return }
+        ghostty_surface_set_focus(surface, (window?.isKeyWindow ?? false) && window?.firstResponder === self)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        occlusionObserver.map(NotificationCenter.default.removeObserver)
-        occlusionObserver = nil
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers.removeAll()
         if let window {
-            occlusionObserver = NotificationCenter.default.addObserver(
+            let nc = NotificationCenter.default
+            windowObservers.append(nc.addObserver(
                 forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
-            ) { [weak self] _ in self?.syncOcclusion() }
+            ) { [weak self] _ in self?.syncOcclusion() })
+            windowObservers.append(nc.addObserver(
+                forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.syncDisplayID() })
+            windowObservers.append(nc.addObserver(
+                forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.syncWindowFocus() })
+            windowObservers.append(nc.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.syncWindowFocus() })
         }
         // Not in a window: another session is selected, so let the renderer idle.
         syncOcclusion()
-        guard let surface else { return }
+        guard surface != nil else { return }
         if let window {
-            if let id = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                ghostty_surface_set_display_id(surface, id.uint32Value)
-            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.contentsScale = window.backingScaleFactor
+            CATransaction.commit()
+            syncDisplayID()
             updateScale()
             sizeDidChange(frame.size)
+            syncWindowFocus()
         }
     }
 
@@ -197,21 +223,25 @@ final class TerminalSurfaceView: NSView {
             layer?.contentsScale = window.backingScaleFactor
             CATransaction.commit()
         }
+        syncDisplayID()
         updateScale()
         sizeDidChange(contentSize)
     }
 
     private func updateScale() {
-        guard let surface, frame.width > 0, frame.height > 0 else { return }
+        guard window != nil, let surface, frame.width > 0, frame.height > 0 else { return }
         let fb = convertToBacking(frame)
         ghostty_surface_set_content_scale(surface, fb.width / frame.width, fb.height / frame.height)
     }
 
     private func sizeDidChange(_ size: CGSize) {
         contentSize = size
-        guard let surface, size.width > 0, size.height > 0 else { return }
+        guard window != nil, let surface, size.width > 0, size.height > 0 else { return }
         let px = convertToBacking(size)
-        ghostty_surface_set_size(surface, UInt32(px.width), UInt32(px.height))
+        let w = UInt32(px.width.rounded())
+        let h = UInt32(px.height.rounded())
+        guard w > 0, h > 0 else { return }
+        ghostty_surface_set_size(surface, w, h)
     }
 
     private var cellSize: CGSize {
@@ -234,6 +264,9 @@ final class TerminalSurfaceView: NSView {
     }
 
     func setMouseShape(_ shape: ghostty_action_mouse_shape_e) {
+        guard let window, !isHiddenOrHasHiddenAncestor else { return }
+        let loc = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(loc) else { return }
         let cursor: NSCursor
         switch shape {
         case GHOSTTY_MOUSE_SHAPE_POINTER: cursor = .pointingHand
@@ -459,17 +492,21 @@ final class TerminalSurfaceView: NSView {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        let mod: UInt32
+        if hasMarkedText() { return }
+        let raw = event.modifierFlags.rawValue
+        let pressed: Bool
         switch event.keyCode {
-        case 0x39: mod = GHOSTTY_MODS_CAPS.rawValue
-        case 0x38, 0x3C: mod = GHOSTTY_MODS_SHIFT.rawValue
-        case 0x3B, 0x3E: mod = GHOSTTY_MODS_CTRL.rawValue
-        case 0x3A, 0x3D: mod = GHOSTTY_MODS_ALT.rawValue
-        case 0x37, 0x36: mod = GHOSTTY_MODS_SUPER.rawValue
+        case 0x39: pressed = event.modifierFlags.contains(.capsLock)
+        case 0x38: pressed = raw & UInt(NX_DEVICELSHIFTKEYMASK) != 0
+        case 0x3C: pressed = raw & UInt(NX_DEVICERSHIFTKEYMASK) != 0
+        case 0x3B: pressed = raw & UInt(NX_DEVICELCTLKEYMASK) != 0
+        case 0x3E: pressed = raw & UInt(NX_DEVICERCTLKEYMASK) != 0
+        case 0x3A: pressed = raw & UInt(NX_DEVICELALTKEYMASK) != 0
+        case 0x3D: pressed = raw & UInt(NX_DEVICERALTKEYMASK) != 0
+        case 0x37: pressed = raw & UInt(NX_DEVICELCMDKEYMASK) != 0
+        case 0x36: pressed = raw & UInt(NX_DEVICERCMDKEYMASK) != 0
         default: return
         }
-        if hasMarkedText() { return }
-        let pressed = Self.mods(event.modifierFlags).rawValue & mod != 0
         keyAction(pressed ? GHOSTTY_ACTION_PRESS : GHOSTTY_ACTION_RELEASE, event: event)
     }
 
@@ -477,7 +514,7 @@ final class TerminalSurfaceView: NSView {
     /// Ghostty keybinding (cmd+c, cmd+v, cmd+t, ...) we take it; otherwise it
     /// falls through to the menu bar.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown, let surface, window?.firstResponder === self else { return false }
+        guard event.type == .keyDown, let surface, window?.firstResponder === self, !hasMarkedText() else { return false }
 
         var k = keyEvent(event, GHOSTTY_ACTION_PRESS)
         var flags = ghostty_binding_flags_e(0)
@@ -561,14 +598,20 @@ extension TerminalSurfaceView {
 
     /// Send `files` to the server, then paste their paths there.
     func pasteOnServer(_ files: [URL]) {
-        guard let upload = uploadToServer else { return }
+        guard let upload = uploadToServer, canUploadToServer() else { return }
+        let cacheDir = AppPaths.cache.appendingPathComponent("pastes", isDirectory: true).standardizedFileURL.path + "/"
+        let tempFiles = files.filter { $0.standardizedFileURL.path.hasPrefix(cacheDir) }
         Task { @MainActor [weak self] in
+            defer {
+                for f in tempFiles { try? FileManager.default.removeItem(at: f) }
+            }
             var paths: [String] = []
             for file in files {
                 switch await upload(file) {
                 case .success(let path):
                     paths.append(PasteboardText.shellEscape(path))
                 case .failure(let error):
+                    guard self != nil else { return }
                     NSSound.beep()
                     let alert = NSAlert()
                     alert.messageText = "没能把\(file.pathExtension.lowercased() == "png" ? "图片" : "文件")传到服务器上"
@@ -599,7 +642,7 @@ extension TerminalSurfaceView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if uploadToServer != nil, let files = PasteboardText.filesToUpload(sender.draggingPasteboard) {
+        if uploadToServer != nil, canUploadToServer(), let files = PasteboardText.filesToUpload(sender.draggingPasteboard) {
             pasteOnServer(files)
             focus()
             return true
@@ -658,7 +701,6 @@ extension TerminalSurfaceView: NSTextInputClient {
     }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
-        guard NSApp.currentEvent != nil else { return }
         let chars: String
         switch string {
         case let v as NSAttributedString: chars = v.string

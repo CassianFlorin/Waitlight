@@ -111,7 +111,7 @@ enum WorktreeInclude {
     private static func ignoredPaths(_ paths: [String], in repo: String) -> Set<String> {
         guard !paths.isEmpty else { return [] }
         // Exits 1 when none is ignored, which `run` reports as a failure.
-        guard let out = try? Git.run(["check-ignore", "--"] + paths, in: repo) else { return [] }
+        guard let out = try? Git.run(["-c", "core.quotePath=false", "check-ignore", "--"] + paths, in: repo) else { return [] }
         return Set(out.split(separator: "\n").map {
             var p = String($0)
             while p.hasSuffix("/") { p.removeLast() }

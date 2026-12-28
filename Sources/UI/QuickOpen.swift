@@ -140,7 +140,8 @@ enum QuickOpen {
 
         // Folders: recent ones, plus a path you typed if it exists.
         var folders = workspace.recentDirectories
-        let typed = (q as NSString).expandingTildeInPath
+        var typed = (q as NSString).expandingTildeInPath
+        while typed.count > 1 && typed.hasSuffix("/") { typed.removeLast() }
         var isDir: ObjCBool = false
         if q.hasPrefix("/") || q.hasPrefix("~"),
            FileManager.default.fileExists(atPath: typed, isDirectory: &isDir), isDir.boolValue,
@@ -154,7 +155,7 @@ enum QuickOpen {
             }
             add(.folders, id: "dir:\(dir)", symbol: "folder", title: dir.abbreviatingHome,
                 subtitle: dir == typed && !workspace.recentDirectories.contains(dir) ? "你输入的路径" : "最近用过",
-                actions: actions)
+                searchable: [dir], actions: actions)
         }
 
         // Commands.
@@ -273,6 +274,11 @@ struct QuickOpenView: View {
                 workspace.quickOpenSeed = ""
             }
         }
+        .onDisappear {
+            if !workspace.showingDashboard {
+                DispatchQueue.main.async { workspace.selected?.focusedPane?.terminal.focus() }
+            }
+        }
     }
 
     private func row(_ item: QuickOpen.Item, index: Int) -> some View {
@@ -298,20 +304,22 @@ struct QuickOpenView: View {
                     Text("↩").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
             } else {
-                HStack(spacing: 4) {
-                    ForEach(Array(item.actions.enumerated()), id: \.element.id) { j, action in
-                        Button(action.label) { run(action) }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(isSelected && j == actionIndex ? Color.accentColor.opacity(0.35)
-                                        : Color.white.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.12)))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(item.actions.enumerated()), id: \.element.id) { j, action in
+                            Button(action.label) { run(action) }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(isSelected && j == actionIndex ? Color.accentColor.opacity(0.35)
+                                            : Color.white.opacity(0.06),
+                                            in: RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(0.12)))
+                        }
                     }
                 }
-                .fixedSize()
+                .frame(maxWidth: 380, alignment: .trailing)
             }
         }
         .padding(.horizontal, 14)

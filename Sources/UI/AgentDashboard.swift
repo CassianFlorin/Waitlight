@@ -109,16 +109,24 @@ struct AgentDashboard: View {
         return result
     }
 
-    private var selected: AgentEntry? {
-        workspace.agentEntries.first { $0.id == selection }
+    private func selected(in groups: [Group]) -> AgentEntry? {
+        guard let selection else { return nil }
+        for group in groups {
+            if let entry = group.entries.first(where: { $0.id == selection }) { return entry }
+        }
+        return nil
     }
 
     var body: some View {
         let groups = groups
+        let selectedEntry = selected(in: groups)
         VStack(spacing: 0) {
             header
             // A task's worktree is that task's; the next task starts from the main checkout.
-            AgentDispatchBar(suggestedDirectory: selected.map { $0.session.worktree?.repo ?? $0.directory })
+            // Never pass a remote Linux path as a local macOS directory.
+            AgentDispatchBar(suggestedDirectory: selectedEntry.flatMap {
+                $0.session.remote == nil ? ($0.session.worktree?.repo ?? $0.directory) : nil
+            })
             if groups.isEmpty {
                 empty
             } else {
@@ -159,7 +167,7 @@ struct AgentDashboard: View {
                 } primaryAction: { ids in
                     if let entry = workspace.agentEntries.first(where: { ids.contains($0.id) }) { open(entry) }
                 }
-                if let entry = selected {
+                if let entry = selectedEntry {
                     Divider()
                     AgentPeek(entry: entry, open: { open(entry) })
                         .id(entry.id)
@@ -167,10 +175,11 @@ struct AgentDashboard: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onExitCommand { workspace.showingDashboard = false }
         .onAppear {
             // Start on what most needs you (the first row), like the sidebar's ⌘⇧J.
-            if selected == nil { selection = groups.first?.entries.first?.id }
+            if selectedEntry == nil { selection = groups.first?.entries.first?.id }
             listFocused = true
         }
     }
@@ -523,6 +532,11 @@ private struct ServerFolderPicker: View {
             Text("在服务器上用 git 建 worktree，Agent 在 tmux 会话里跑；服务器上不装任何东西。")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if workspace.hosts.isEmpty && workspace.sshConfigAliases.filter({ !workspace.gitHostingAliases.contains($0) }).isEmpty {
+                Text("还没有可用的服务器，请先在「管理服务器」里添加。")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("确定", action: confirm)
@@ -533,8 +547,9 @@ private struct ServerFolderPicker: View {
         .padding(14)
         .frame(width: 340)
         .onAppear {
+            let aliases = workspace.sshConfigAliases.filter { !workspace.gitHostingAliases.contains($0) }
             let host = initial.flatMap { f in workspace.hosts.first { $0.id == f.hostID } } ?? workspace.hosts.first
-            choice = host?.id.uuidString ?? workspace.sshConfigAliases.first.map { "alias:" + $0 } ?? ""
+            choice = host?.id.uuidString ?? aliases.first.map { "alias:" + $0 } ?? ""
             path = initial?.path ?? host?.remoteDirectory.flatMap { $0.isEmpty ? nil : $0 } ?? "~"
         }
     }
@@ -649,6 +664,7 @@ private struct AgentPeek: View {
     @EnvironmentObject private var workspace: Workspace
     @State private var lines: [String] = []
     @State private var reply = ""
+    @ObservedObject private var visibility = AppVisibility.shared
 
     private static let shownLines = 10
     /// What an agent's own prompts are answered with: an option's number,
@@ -668,6 +684,7 @@ private struct AgentPeek: View {
     private struct PeekWatch: Equatable {
         var disconnected: Bool
         var activity: AgentActivity
+        var visible: Bool
     }
 
     var body: some View {
@@ -722,8 +739,8 @@ private struct AgentPeek: View {
         // One copy on selection. Keep copying only while the agent is working
         // or waiting; an idle viewport does not change, and each copy asks
         // libghostty for the whole screen.
-        .task(id: PeekWatch(disconnected: entry.session.isDisconnected, activity: entry.agent.activity)) {
-            let busy = !entry.session.isDisconnected && entry.agent.activity.isBusy
+        .task(id: PeekWatch(disconnected: entry.session.isDisconnected, activity: entry.agent.activity, visible: visibility.isVisible)) {
+            let busy = visibility.isVisible && !entry.session.isDisconnected && entry.agent.activity.isBusy
             func capture() {
                 let next = Self.tail(entry.pane.terminal.visibleText())
                 if next != lines { lines = next }

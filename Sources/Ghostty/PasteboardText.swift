@@ -59,6 +59,7 @@ enum PasteboardText {
         let url = dir.appendingPathComponent("paste-\(fmt.string(from: Date())).png")
         do {
             try png.write(to: url, options: .atomic)
+            pruneCache(in: dir)
             return url.path
         } catch {
             NSLog("Waitlight: failed to save pasted image: %@", error.localizedDescription)
@@ -66,8 +67,28 @@ enum PasteboardText {
         }
     }
 
-    /// Backslash-escape characters the shell would otherwise interpret.
+    private static func pruneCache(in dir: URL, maxAge: TimeInterval = 7 * 86_400, maxFiles: Int = 100) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: .skipsHiddenFiles
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        let dated = urls.map { url -> (url: URL, date: Date) in
+            let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (url, d)
+        }.sorted { $0.date > $1.date }
+        for (idx, item) in dated.enumerated() where idx >= maxFiles || item.date < cutoff {
+            try? fm.removeItem(at: item.url)
+        }
+    }
+
+    /// Shell-escape a path or text fragment. Paths containing newlines or
+    /// control characters fall back to POSIX single-quoting so they can't
+    /// execute trailing lines when bracketed paste is off.
     static func shellEscape(_ s: String) -> String {
+        if s.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) {
+            return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
         let special: Set<Character> = [" ", "\\", "(", ")", "[", "]", "{", "}", "<", ">", "'", "\"",
                                        "`", "!", "#", "$", "&", ";", "|", "*", "?", "\t", "~"]
         var out = ""

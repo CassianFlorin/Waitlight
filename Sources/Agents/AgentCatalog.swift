@@ -19,9 +19,11 @@ final class AgentCatalog: ObservableObject {
 
     init() {
         load()
-        // A remembered result fills the menus without a login shell. The first
-        // launch (no file yet) still has to ask the shell.
-        if !loadPaths() { detectInstalled() }
+        // A remembered result fills the menus without a login shell. Re-detect
+        // when the cache is missing OR lacks a newly introduced built-in executable.
+        let loaded = loadPaths()
+        let missingKey = agents.compactMap(\.executable).contains { installed[$0] == nil }
+        if !loaded || missingKey { detectInstalled() }
     }
 
     /// Not hidden by you (installed or not): what 管理 Agent lists first.
@@ -82,12 +84,19 @@ final class AgentCatalog: ObservableObject {
         var list = AgentKind.builtIns
         if let data = try? Data(contentsOf: url),
            let saved = try? JSONDecoder().decode([AgentKind].self, from: data) {
+            let rawList = (try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+            var rawByID: [String: [String: Any]] = [:]
+            for obj in rawList {
+                if let id = obj["id"] as? String { rawByID[id] = obj }
+            }
             for var a in saved {
                 if let i = list.firstIndex(where: { $0.id == a.id }) {
                     a.isBuiltIn = true
-                    // Saved by a version that knew fewer ways to get status.
-                    if a.hooks == .none { a.hooks = list[i].hooks }
-                    if a.promptArgs.isEmpty { a.promptArgs = list[i].promptArgs }
+                    let raw = rawByID[a.id]
+                    // Only backfill defaults when the key was absent (older version);
+                    // respect explicit user choices of `.none` or `""`.
+                    if raw?["hooks"] == nil, a.hooks == .none { a.hooks = list[i].hooks }
+                    if raw?["promptArgs"] == nil, a.promptArgs.isEmpty { a.promptArgs = list[i].promptArgs }
                     // Not editable, so always the current preset's.
                     a.installHint = list[i].installHint
                     list[i] = a
@@ -169,14 +178,47 @@ final class AgentCatalog: ObservableObject {
         p.standardError = FileHandle.nullDevice
         var result: [String: String?] = [:]
         for n in names { result[n] = .some(nil) }
-        do { try p.run() } catch { return nil }
+
+        final class OutputBuffer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func append(_ chunk: Data) { lock.lock(); data.append(chunk); lock.unlock() }
+            func snapshot() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+        }
+        let buffer = OutputBuffer()
+        let readHandle = out.fileHandleForReading
+        let eofGroup = DispatchGroup()
+        eofGroup.enter()
+        readHandle.readabilityHandler = { h in
+            let chunk = h.availableData
+            if chunk.isEmpty {
+                h.readabilityHandler = nil
+                eofGroup.leave()
+            } else {
+                buffer.append(chunk)
+            }
+        }
+
+        do { try p.run() } catch {
+            readHandle.readabilityHandler = nil
+            eofGroup.leave()
+            return nil
+        }
 
         // Interactive shells can hang on odd rc files; don't wait forever.
         let deadline = Date().addingTimeInterval(10)
         while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate(); return nil }
-
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        if p.isRunning {
+            let pid = p.processIdentifier
+            p.terminate()
+            usleep(200_000)
+            if p.isRunning { kill(pid, SIGKILL) }
+            readHandle.readabilityHandler = nil
+            return nil
+        }
+        _ = eofGroup.wait(timeout: .now() + 2)
+        readHandle.readabilityHandler = nil
+        let text = String(decoding: buffer.snapshot(), as: UTF8.self)
         for line in text.components(separatedBy: .newlines) where line.hasPrefix("@@") {
             let parts = line.dropFirst(2).split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2 else { continue }

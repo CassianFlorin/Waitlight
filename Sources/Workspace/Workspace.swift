@@ -55,6 +55,8 @@ final class Workspace: ObservableObject {
     private var cancellables: [AgentSession.ID: AnyCancellable] = [:]
     /// Install sessions we're waiting on, to re-detect agents when they finish.
     private var installWatchers: [AgentSession.ID: AnyCancellable] = [:]
+    private var sshResolveTask: Task<Void, Never>?
+    private var removingWorktree: Set<AgentSession.ID> = []
     private let store = WorkspaceStore()
 
     var selected: AgentSession? { sessions.first { $0.id == selectedID } }
@@ -129,6 +131,7 @@ final class Workspace: ObservableObject {
                     let session = makeRemoteSession(host, sessionName: ref.sessionName, customName: s.customName,
                                                     group: s.group, layout: s.layout, directory: ref.directory,
                                                     worktree: s.worktree, agent: trackedRemoteAgent(in: s.layout))
+                    session.pinned = s.pinned == true
                     add(session, select: false)
                 }
                 continue
@@ -176,17 +179,32 @@ final class Workspace: ObservableObject {
         return session
     }
 
+    private func wireUpload(for session: AgentSession, on pane: PaneView) {
+        guard let hostID = session.remote?.hostID else { return }
+        pane.terminal.canUploadToServer = { [weak session] in session?.isDisconnected == false }
+        pane.terminal.uploadToServer = { [weak self] file in
+            guard let host = self?.hosts.first(where: { $0.id == hostID }) else {
+                return .failure(SSH.ProbeError(message: "找不到这台服务器的设置"))
+            }
+            return await SSH.upload(file, to: host)
+        }
+    }
+
     private func add(_ session: AgentSession, select: Bool) {
-        session.isFrontmost = { [weak self, weak session] in self?.selectedID == session?.id }
+        session.isFrontmost = { [weak self, weak session] in
+            self?.showingDashboard == false && self?.selectedID == session?.id
+        }
+        session.takenCodexIDs = { [weak self] in
+            Set(self?.sessions.flatMap(\.panes).compactMap { $0.agent?.conversationID } ?? [])
+        }
+        session.onPrimaryPaneChanged = { [weak self, weak session] pane in
+            guard let self, let session else { return }
+            self.wireUpload(for: session, on: pane)
+        }
         session.onWorkspaceEvent = { [weak self] session, event in self?.handle(event, from: session) }
         session.detectAgent = { [weak self] title in self?.catalog.agent(runBy: title) }
-        if let hostID = session.remote?.hostID, let ssh = session.panes.first(where: { $0.isPrimary }) {
-            ssh.terminal.uploadToServer = { [weak self] file in
-                guard let host = self?.hosts.first(where: { $0.id == hostID }) else {
-                    return .failure(SSH.ProbeError(message: "找不到这台服务器的设置"))
-                }
-                return await SSH.upload(file, to: host)
-            }
+        if let ssh = session.panes.first(where: { $0.isPrimary }) {
+            wireUpload(for: session, on: ssh)
         }
         if let hostID = session.worktree?.hostID {
             session.remoteSnapshot = { [weak self] wt in
@@ -211,7 +229,8 @@ final class Workspace: ObservableObject {
     /// Open a session that runs `command`, locally or on `host`. With a host
     /// the session counts as that server's, so the 性能 panel stays on it.
     @discardableResult
-    func openCommand(_ command: String, title: String, on host: RemoteHost?) -> AgentSession {
+    func openCommand(_ command: String, title: String, on host: RemoteHost?,
+                     directory: String = NSHomeDirectory()) -> AgentSession {
         let session: AgentSession
         if let host {
             session = AgentSession(kind: .ssh, directory: NSHomeDirectory(), customName: title,
@@ -220,7 +239,7 @@ final class Workspace: ObservableObject {
                                    remoteName: host.name, remoteLabel: host.address,
                                    connectCommand: SSH.commandLine(for: host, remoteCommand: command))
         } else {
-            session = AgentSession(kind: .shell, directory: NSHomeDirectory(), customName: title,
+            session = AgentSession(kind: .shell, directory: directory, customName: title,
                                    group: selected?.group, startCommand: command)
         }
         ephemeral.insert(session.id)
@@ -228,13 +247,27 @@ final class Workspace: ObservableObject {
         return session
     }
 
+    /// Open a folder, script/executable, or `ssh://` URL delivered by macOS
+    /// (Finder "Open With", `open -a Waitlight …`, Dock drag-and-drop, or URL links).
+    func openExternal(_ url: URL) {
+        guard let action = ExternalOpen.action(for: url) else { return }
+        switch action {
+        case .shell(let directory):
+            open(kind: .shell, directory: directory)
+        case .command(let command, let title, let directory):
+            openCommand(command, title: title, on: nil, directory: directory)
+        }
+    }
+
     func close(_ session: AgentSession) {
         ephemeral.remove(session.id)
         let order = orderedSessions
         guard let idx = order.firstIndex(where: { $0.id == session.id }) else { return }
         cancellables[session.id] = nil
+        installWatchers[session.id] = nil
         session.panes.forEach { $0.removeFromSuperview() }
         sessions.removeAll { $0.id == session.id }
+        pruneEmptyGroups()
         if selectedID == session.id {
             let rest = orderedSessions
             selectedID = rest.isEmpty ? nil : rest[min(idx, rest.count - 1)].id
@@ -385,10 +418,12 @@ final class Workspace: ObservableObject {
     /// worktree has uncommitted changes.
     func closeRemovingWorktree(_ session: AgentSession) {
         guard let worktree = session.worktree else { return close(session) }
+        guard removingWorktree.insert(session.id).inserted else { return }
         let isDirty: () async throws -> Bool
         let remove: (Bool) async throws -> Void
         if let hostID = worktree.hostID {
             guard let host = hosts.first(where: { $0.id == hostID }) else {
+                removingWorktree.remove(session.id)
                 let alert = NSAlert()
                 alert.messageText = "找不到 worktree 所在的服务器"
                 alert.informativeText = "这台服务器已经从 Waitlight 删除了，worktree 还在服务器上：\(worktree.path)"
@@ -404,6 +439,7 @@ final class Workspace: ObservableObject {
         }
         let place = worktree.hostID == nil ? worktree.path.abbreviatingHome : worktree.path
         Task {
+            defer { removingWorktree.remove(session.id) }
             let dirty: Bool
             do { dirty = try await isDirty() } catch {
                 let alert = NSAlert()
@@ -520,12 +556,13 @@ final class Workspace: ObservableObject {
     }
 
     private func resolveSSHDestinations(_ names: [String], fingerprint: [SSHConfigReader.Stamp], force: Bool) {
+        sshResolveTask?.cancel()
         let unique = Array(Set(names))
-        Task { [weak self] in
+        sshResolveTask = Task { [weak self] in
             let found = await Task.detached(priority: .utility) {
                 SSHConfigReader.destinations(unique, fingerprint: fingerprint, force: force)
             }.value
-            guard let self, self.sshDestinations != found else { return }
+            guard !Task.isCancelled, let self, self.sshDestinations != found else { return }
             self.sshDestinations = found
         }
     }
@@ -676,6 +713,8 @@ final class Workspace: ObservableObject {
 
     func saveHost(_ host: RemoteHost) {
         if let i = hosts.firstIndex(where: { $0.id == host.id }) { hosts[i] = host } else { hosts.append(host) }
+        if host.auth != .password { HostKeychain.deletePassword(for: host.id) }
+        remoteListings[host.id] = nil
         hostStore.save(hosts)
         reloadSSHConfig()
         // Keep labels of open sessions in sync.
@@ -687,6 +726,9 @@ final class Workspace: ObservableObject {
 
     func deleteHost(_ host: RemoteHost) {
         hosts.removeAll { $0.id == host.id }
+        remoteListings[host.id] = nil
+        serverOpen[host.id] = nil
+        recentRemoteFolders.removeAll { $0.hostID == host.id }
         HostKeychain.deletePassword(for: host.id)
         hostStore.save(hosts)
         reloadSSHConfig()
@@ -1022,6 +1064,7 @@ private struct SessionChrome: Equatable {
     var worktree: WorktreeRef?
     var git: GitSnapshot?
     var activities: [AgentActivity]
+    var focusedPane: ObjectIdentifier?
 
     @MainActor
     init(_ session: AgentSession) {
@@ -1034,6 +1077,7 @@ private struct SessionChrome: Equatable {
         worktree = session.worktree
         git = session.git
         activities = session.panes.map { $0.agent?.activity ?? .none }
+        focusedPane = session.focusedPane.map(ObjectIdentifier.init)
     }
 }
 

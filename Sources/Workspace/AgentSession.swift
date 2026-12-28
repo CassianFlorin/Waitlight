@@ -157,6 +157,10 @@ final class AgentSession: ObservableObject, Identifiable {
     private(set) var connectCommand: String?
     /// Asks the workspace whether this session is the one on screen.
     var isFrontmost: () -> Bool = { false }
+    /// All conversation IDs currently claimed across the workspace (for Codex discovery).
+    var takenCodexIDs: () -> Set<String> = { [] }
+    /// Called when the primary pane changes after a close.
+    var onPrimaryPaneChanged: ((PaneView) -> Void)?
 
     /// SSH sessions are named after the server; the terminal title would just
     /// be the local shell's cwd whenever we're disconnected.
@@ -275,7 +279,7 @@ final class AgentSession: ObservableObject, Identifiable {
         guard gitRefresh == nil else { gitRefreshAgain = true; return }
         let dir = directory
         // Count from the branch point only while inside the task's worktree.
-        let base = worktree.flatMap { dir.hasPrefix($0.path) ? $0.base : nil }
+        let base = worktree.flatMap { (dir == $0.path || dir.hasPrefix($0.path + "/")) ? $0.base : nil }
         gitRefresh = Task { [weak self] in
             let snap = await Task.detached(priority: .utility) { Git.snapshot(of: dir, base: base) }.value
             guard let self else { return }
@@ -559,7 +563,9 @@ final class AgentSession: ObservableObject, Identifiable {
                 if Task.isCancelled { return }
                 // Two Codex agents in one folder must not claim the same conversation.
                 let taken = await MainActor.run {
-                    Set(self?.panes.compactMap { $0.agent?.conversationID } ?? [])
+                    var ids = Set(self?.panes.compactMap { $0.agent?.conversationID } ?? [])
+                    if let extra = self?.takenCodexIDs() { ids.formUnion(extra) }
+                    return ids
                 }
                 let found = await Task.detached {
                     ConversationHistory.findNewCodexSession(directory: dir, since: since, excluding: taken)
@@ -578,6 +584,7 @@ final class AgentSession: ObservableObject, Identifiable {
 
     /// Re-run ssh in the first pane; tmux/zellij brings the remote state back.
     func reconnect(with command: String? = nil) {
+        guard isDisconnected else { return }
         if let command { connectCommand = command }
         guard let cmd = connectCommand, let pane = panes.first(where: { $0.isPrimary }) else { return }
         status = .running
@@ -621,6 +628,9 @@ final class AgentSession: ObservableObject, Identifiable {
     }
 
     private func close(_ pane: PaneView, confirm: Bool) {
+        // Check before presenting a modal alert so duplicate close requests
+        // never prompt for a pane that is already gone.
+        guard root.find(pane) != nil else { return }
         if confirm {
             let alert = NSAlert()
             alert.messageText = "关闭这个窗格？"
@@ -637,12 +647,17 @@ final class AgentSession: ObservableObject, Identifiable {
             onWorkspaceEvent?(self, .closeSession)
             return
         }
+        let wasPrimary = pane.isPrimary
         guard root.removeLeaf(node) else { return }
         paneTitles[ObjectIdentifier(pane)] = nil
         pane.removeFromSuperview()
         if zoomedPane === pane { zoomedPane = nil }
         let next = root.leaves.first { $0.isPrimary } ?? root.leaves.first
-        focusedPane = next
+        if wasPrimary, let next {
+            next.isPrimary = true
+            onPrimaryPaneChanged?(next)
+        }
+        if let next { setFocused(next) } else { focusedPane = nil }
         layoutVersion += 1
         if let next { DispatchQueue.main.async { next.terminal.focus() } }
     }
@@ -658,7 +673,8 @@ final class AgentSession: ObservableObject, Identifiable {
         }
         guard let target else { return }
         if zoomedPane != nil { zoomedPane = target; layoutVersion += 1 }
-        target.terminal.focus()
+        setFocused(target)
+        DispatchQueue.main.async { target.terminal.focus() }
     }
 
     /// Nearest pane in a direction, by on-screen geometry.

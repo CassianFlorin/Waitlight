@@ -12,7 +12,7 @@ configs:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.8.1"
+    MARKETING_VERSION: "0.13.3"
     CURRENT_PROJECT_VERSION: "1"
     # Public half of the update-signing key (scripts/setup-update-key.sh).
     # The private half is the SPARKLE_ED_PRIVATE_KEY repo secret.
@@ -61,12 +61,35 @@ targets:
       properties:
         # UI is Chinese; this also makes system menus and date formatting Chinese.
         CFBundleDevelopmentRegion: zh-Hans
-        CFBundleLocalizations: [zh-Hans, en]
+        CFBundleLocalizations: [zh-Hans]
         CFBundleName: Waitlight
         CFBundleDisplayName: Waitlight
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMinimumSystemVersion: "14.0"
+        LSApplicationCategoryType: public.app-category.developer-tools
+        MDItemKeywords: "Terminal, 终端, Shell, SSH"
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Terminal shell script
+            CFBundleTypeRole: Shell
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.apple.terminal.shell-script]
+          - CFBundleTypeName: Terminal scripts
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            CFBundleTypeExtensions: [command, tool, sh, zsh, csh, pl]
+          - CFBundleTypeName: Folders
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.directory]
+          - CFBundleTypeName: Unix executable
+            CFBundleTypeRole: Shell
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.unix-executable]
+        CFBundleURLTypes:
+          - CFBundleURLName: ssh URL
+            CFBundleURLSchemes: [ssh]
+            LSHandlerRank: Alternate
         NSHumanReadableCopyright: "Copyright © 2026 CassianFlorin. MIT License."
         # Shown when a program running in a terminal asks for these (it inherits
         # the terminal's permissions). Matches the entitlements in Support/.
@@ -75,8 +98,24 @@ targets:
         NSCameraUsageDescription: "终端里运行的程序想要使用摄像头。"
         NSContactsUsageDescription: "终端里运行的程序想要访问通讯录。"
         NSCalendarsUsageDescription: "终端里运行的程序想要访问日历。"
+        NSCalendarsFullAccessUsageDescription: "终端里运行的程序想要访问日历。"
+        NSLocalNetworkUsageDescription: "终端里运行的程序想要访问局域网设备（例如连接内网服务器或 Docker）。"
+        NSDesktopFolderUsageDescription: "终端里运行的程序想要访问「桌面」文件夹。"
+        NSDocumentsFolderUsageDescription: "终端里运行的程序想要访问「文稿」文件夹。"
+        NSDownloadsFolderUsageDescription: "终端里运行的程序想要访问「下载」文件夹。"
+        NSRemovableVolumesUsageDescription: "终端里运行的程序想要访问可移动宗卷上的文件。"
+        NSNetworkVolumesUsageDescription: "终端里运行的程序想要访问网络宗卷上的文件。"
         NSLocationUsageDescription: "终端里运行的程序想要获取位置。"
         NSPhotoLibraryUsageDescription: "终端里运行的程序想要访问照片。"
+        NSServices:
+          - NSMenuItem:
+              default: "在 Waitlight 中打开文件夹"
+            NSMessage: openFolderService
+            NSPortName: Waitlight
+            NSRequiredContext:
+              NSTextContent: FilePath
+            NSSendFileTypes: [public.directory]
+            NSSendTypes: [NSFilenamesPboardType, public.plain-text]
         # Sparkle (Sources/App/AppUpdater.swift). Release CI publishes
         # appcast.xml with every GitHub Release; "latest" redirects to it.
         SUFeedURL: "https://github.com/CassianFlorin/Waitlight/releases/latest/download/appcast.xml"

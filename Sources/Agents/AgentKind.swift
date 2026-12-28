@@ -103,18 +103,18 @@ struct AgentKind: Codable, Hashable, Identifiable {
     static let claude = AgentKind(
         id: "claude", name: "Claude Code", symbol: "sparkle", command: "claude",
         newArgs: "--session-id {id}", resumeArgs: "--resume {id}", continueArgs: "--continue",
-        promptArgs: "{prompt}", history: .claude, hooks: .claude,
+        promptArgs: "-- {prompt}", history: .claude, hooks: .claude,
         installHint: "curl -fsSL https://claude.ai/install.sh | bash", isBuiltIn: true)
 
     static let codex = AgentKind(
         id: "codex", name: "Codex", symbol: "chevron.left.forwardslash.chevron.right", command: "codex",
         newArgs: "", resumeArgs: "resume {id}", continueArgs: "resume --last",
-        promptArgs: "{prompt}", history: .codex, hooks: .codex, installHint: "brew install codex", isBuiltIn: true)
+        promptArgs: "-- {prompt}", history: .codex, hooks: .codex, installHint: "brew install codex", isBuiltIn: true)
 
     static let grok = AgentKind(
         id: "grok", name: "Grok", symbol: "bolt", command: "grok",
         newArgs: "--session-id {id}", resumeArgs: "--resume {id}", continueArgs: "--continue",
-        promptArgs: "{prompt}", history: .grok, hooks: .grok, installHint: "见 x.ai 的 Grok CLI 安装说明", isBuiltIn: true)
+        promptArgs: "-- {prompt}", history: .grok, hooks: .grok, installHint: "见 x.ai 的 Grok CLI 安装说明", isBuiltIn: true)
 
     static let gemini = AgentKind(
         id: "gemini", name: "Gemini", symbol: "diamond", command: "gemini",
@@ -137,7 +137,7 @@ struct AgentKind: Codable, Hashable, Identifiable {
 
     static let cursor = AgentKind(
         id: "cursor", name: "Cursor CLI", symbol: "cursorarrow.rays", command: "cursor-agent",
-        resumeArgs: "--resume {id}", continueArgs: "resume", promptArgs: "{prompt}",
+        resumeArgs: "--resume {id}", continueArgs: "resume", promptArgs: "-- {prompt}",
         installHint: "curl https://cursor.com/install -fsS | bash", isBuiltIn: true)
 
     static let copilot = AgentKind(
@@ -147,7 +147,7 @@ struct AgentKind: Codable, Hashable, Identifiable {
 
     static let droid = AgentKind(
         id: "droid", name: "Droid", symbol: "ant", command: "droid",
-        resumeArgs: "--resume {id}", continueArgs: "--resume", promptArgs: "{prompt}",
+        resumeArgs: "--resume {id}", continueArgs: "--resume", promptArgs: "-- {prompt}",
         installHint: "curl -fsSL https://app.factory.ai/cli | sh", isBuiltIn: true)
 
     static let amp = AgentKind(
@@ -195,9 +195,14 @@ extension AgentKind {
         let id = assignsConversationID ? UUID().uuidString.lowercased() : nil
         var result = line(newArgs, id: id)
         if let prompt, canTakePrompt, let base = result {
-            // One line: the command is typed into a shell.
-            let oneLine = prompt.split(whereSeparator: \.isNewline).joined(separator: " ")
-            result = base + " " + promptArgs.replacingOccurrences(of: "{prompt}", with: SSH.quote(oneLine))
+            // One line and stripped of control chars: typed directly into a shell PTY.
+            let oneLine = prompt
+                .split(whereSeparator: \.isNewline)
+                .joined(separator: " ")
+                .unicodeScalars
+                .filter { $0.value >= 0x20 && $0.value != 0x7f }
+            let clean = String(String.UnicodeScalarView(oneLine))
+            result = base + " " + promptArgs.replacingOccurrences(of: "{prompt}", with: SSH.quote(clean))
         }
         return (result, id)
     }

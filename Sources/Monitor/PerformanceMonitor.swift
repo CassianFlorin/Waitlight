@@ -96,6 +96,8 @@ final class PerformanceMonitor: ObservableObject {
     /// Bumped on every (re)configuration; late callbacks from an older
     /// stream compare against it and drop themselves.
     private var generation = 0
+    private var retryCount = 0
+    private static let maxRetries = 5
     weak var workspace: Workspace?
 
     func start(kinds: Set<MonitorKind>, interval: Double, target: MonitorTarget) {
@@ -129,6 +131,7 @@ final class PerformanceMonitor: ObservableObject {
             readings = PerfReadings()
             history = [:]
             remoteError = nil
+            retryCount = 0
         } else {
             for gone in self.kinds.subtracting(kinds) { clear(gone) }
         }
@@ -205,7 +208,8 @@ final class PerformanceMonitor: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == gen else { return }
                     self.connecting = false
-                    self.remoteError = fatal
+                    if fatal == nil { self.retryCount = 0 }
+                    if self.target != .local || fatal != nil { self.remoteError = fatal }
                     self.publish(r, kinds: kinds, fromStream: true)
                 }
             }
@@ -217,9 +221,12 @@ final class PerformanceMonitor: ObservableObject {
                     guard let self, self.generation == gen else { return }
                     self.connecting = false
                     self.stream = nil
+                    guard self.target != .local else { return }
                     self.remoteError = fatal ?? (message.isEmpty ? "连接已断开" : message)
-                    // Not Linux: retrying won't help. Otherwise try again in a while.
-                    if fatal == nil { self.scheduleRetry() }
+                    // Not Linux or permanent SSH error: retrying won't help.
+                    if fatal == nil, !Self.isPermanentSSHError(message), self.retryCount < Self.maxRetries {
+                        self.scheduleRetry()
+                    }
                 }
             }
         }
@@ -227,12 +234,27 @@ final class PerformanceMonitor: ObservableObject {
         s.start()
     }
 
+    private static func isPermanentSSHError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let markers = [
+            "permission denied",
+            "host key verification failed",
+            "remote host identification has changed",
+            "could not resolve hostname",
+            "no route to host",
+            "authentication failed",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     private func scheduleRetry() {
+        let delay = min(10.0 * pow(2.0, Double(retryCount)), 80.0)
+        retryCount += 1
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.reconfigure() }
         }
         retry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func tick() {

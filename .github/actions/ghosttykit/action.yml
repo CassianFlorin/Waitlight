@@ -10,14 +10,15 @@ runs:
       shell: bash
       run: |
         echo "sha=$(git -C vendor/ghostty rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-        # Ghostty declares the minimum Zig in build.zig.zon; resolve the latest
-        # patch release in that major.minor series (e.g. 0.17.1 for 0.17.0) so
-        # CI gets compiler bug fixes without jumping minor versions.
+        # Ghostty declares the minimum Zig in build.zig.zon; pin known-good
+        # patch releases (e.g. 0.17.1 for 0.17.0) deterministically so CI and
+        # Release stay reproducible and share the same cache key.
         min=$(grep -oE 'minimum_zig_version *= *"[^"]+"' vendor/ghostty/build.zig.zon | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-        minor=${min%.*}
-        zig=$(curl -fsSL --retry 3 https://ziglang.org/download/index.json \
-          | python3 -c "import json,sys; p=sys.argv[1]+'.'; vs=[k for k in json.load(sys.stdin) if k.startswith(p) and '-' not in k]; print(max(vs, key=lambda v: tuple(int(x) for x in v.split('.'))) if vs else '')" "$minor" 2>/dev/null || true)
-        zig=${zig:-$min}
+        if [ "$min" = "0.17.0" ]; then
+          zig="0.17.1"
+        else
+          zig="$min"
+        fi
         echo "zig=$zig" >> "$GITHUB_OUTPUT"
         echo "Ghostty $(git -C vendor/ghostty rev-parse --short HEAD), Zig $zig"
 
@@ -28,7 +29,7 @@ runs:
         path: |
           vendor/GhosttyKit.xcframework
           vendor/ghostty-resources
-        key: ghosttykit-${{ runner.os }}-${{ runner.arch }}-${{ steps.v.outputs.sha }}-zig${{ steps.v.outputs.zig }}
+        key: ghosttykit-${{ runner.os }}-${{ runner.arch }}-${{ steps.v.outputs.sha }}-zig${{ steps.v.outputs.zig }}-${{ hashFiles('scripts/build-ghosttykit.sh', 'scripts/prefetch-zig-deps.sh') }}
 
     - name: Install Zig
       if: steps.cache.outputs.cache-hit != 'true'

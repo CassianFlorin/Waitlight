@@ -54,7 +54,7 @@ if [ "$CHECK_ONLY" = 1 ]; then
   echo "ok: $VERSION -> build $BUILD_NUM${HIGHEST:+ (latest tag $HIGHEST)}"
   exit 0
 fi
-TEAM_ID=HU729D6ML5
+TEAM_ID="${TEAM_ID:-HU729D6ML5}"
 APP=Waitlight
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -82,6 +82,7 @@ if ! xcodebuild archive \
   -project "$APP.xcodeproj" -scheme "$APP" -configuration Release \
   -archivePath "$ARCHIVE" -derivedDataPath "$ROOT/build/DerivedData-release" \
   MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
   ${SPARKLE_PUBLIC_ED_KEY:+SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY"} \
   ${BUNDLE_ID:+PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"} \
   > "$ROOT/build/archive.log" 2>&1; then
@@ -152,6 +153,7 @@ v, repo = e["VERSION"], e["REPO_URL"]
 items = "".join(f"<li>{html.escape(l)}</li>" for l in e["CHANGES"].splitlines() if l.strip())
 notes = f"<h3>Waitlight {v}</h3><ul>{items}</ul>" \
         f'<p><a href="{repo}/releases/tag/v{v}">完整更新说明</a></p>'
+notes = notes.replace("]]>", "]]]]><![CDATA[>")
 print(f'''<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>

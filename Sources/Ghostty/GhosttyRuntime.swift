@@ -410,7 +410,7 @@ final class GhosttyRuntime {
         guard let mime = wanted else { return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE }
         // A server session: files and images go to the server first, and
         // their path there is pasted once they arrive.
-        if view.uploadToServer != nil, let files = PasteboardText.filesToUpload(pb) {
+        if view.uploadToServer != nil, view.canUploadToServer(), let files = PasteboardText.filesToUpload(pb) {
             view.pasteOnServer(files)
             return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
         }
@@ -424,18 +424,16 @@ final class GhosttyRuntime {
 
     private static func complete(_ surface: ghostty_surface_t, mime: String, text: String,
                                  confirmed: Bool, state: UnsafeMutableRawPointer) {
-        let bytes = Array(text.utf8)
+        let len = text.utf8.count
         mime.withCString { mimePtr in
-            bytes.withUnsafeBufferPointer { buf in
-                buf.baseAddress!.withMemoryRebound(to: CChar.self, capacity: max(bytes.count, 1)) { dataPtr in
-                    var content = ghostty_clipboard_content_s(mime: mimePtr, data: dataPtr, len: bytes.count)
-                    withUnsafePointer(to: &content) { contentPtr in
-                        var done = ghostty_clipboard_complete_s(
-                            contents: contentPtr, contents_len: 1,
-                            available: nil, available_len: 0,
-                            confirmed: confirmed, remember: false)
-                        ghostty_surface_complete_clipboard_request(surface, &done, state)
-                    }
+            text.withCString { dataPtr in
+                var content = ghostty_clipboard_content_s(mime: mimePtr, data: dataPtr, len: len)
+                withUnsafePointer(to: &content) { contentPtr in
+                    var done = ghostty_clipboard_complete_s(
+                        contents: contentPtr, contents_len: 1,
+                        available: nil, available_len: 0,
+                        confirmed: confirmed, remember: false)
+                    ghostty_surface_complete_clipboard_request(surface, &done, state)
                 }
             }
         }
@@ -471,15 +469,24 @@ final class GhosttyRuntime {
             }
         }
 
-        let alert = NSAlert()
-        alert.messageText = "粘贴的内容可能会直接执行"
-        alert.informativeText = String(text.prefix(600))
-        alert.addButton(withTitle: "粘贴")
-        alert.addButton(withTitle: "取消")
-        if alert.runModal() == .alertFirstButtonReturn {
-            complete(surface, mime: mime, text: text, confirmed: true, state: state)
-        } else {
-            ghostty_surface_deny_clipboard_request(surface, state)
+        // Dispatch out of libghostty's C callback before spinning an AppKit
+        // modal loop so ticks and clipboard callbacks cannot re-enter mid-call.
+        let capturedSurface = surface
+        let capturedState = state
+        DispatchQueue.main.async { [weak view] in
+            guard let view, view.surface == capturedSurface else { return }
+            let alert = NSAlert()
+            alert.messageText = "粘贴的内容可能会直接执行"
+            alert.informativeText = String(text.prefix(600))
+            alert.addButton(withTitle: "粘贴")
+            alert.addButton(withTitle: "取消")
+            let accepted = alert.runModal() == .alertFirstButtonReturn
+            guard view.surface == capturedSurface else { return }
+            if accepted {
+                complete(capturedSurface, mime: mime, text: text, confirmed: true, state: capturedState)
+            } else {
+                ghostty_surface_deny_clipboard_request(capturedSurface, capturedState)
+            }
         }
     }
 

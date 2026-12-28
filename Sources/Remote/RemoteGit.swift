@@ -24,9 +24,10 @@ enum RemoteGit {
         /// The main checkout, even when the folder is a linked worktree.
         var repo: String?
         var branch: String?
-        /// The repository's `.worktreeinclude`, when it has one (nil: none,
-        /// "": unreadable or too big).
+        /// The repository's `.worktreeinclude`, when it has one.
         var include: String?
+        /// Set when `.worktreeinclude` exists but could not be read or exceeded the limit.
+        var includeError: String?
         var hasTmux = false
         var tmuxSessions: [String] = []
 
@@ -65,14 +66,19 @@ enum RemoteGit {
         echo "@branch $(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)"
         f="$repo/.worktreeinclude"
         if [ -f "$f" ]; then
-          if [ "$(wc -c < "$f")" -le \(WorktreeInclude.maxFileSize) ]; then
+          if [ ! -r "$f" ]; then
+            echo "@include_err 不可读"
+          elif [ "$(wc -c < "$f")" -le \(WorktreeInclude.maxFileSize) ]; then
             echo "@include"; sed 's/^/@i /' "$f"
-          else echo "@include"; fi
+          else
+            echo "@include_err 超过大小上限"
+          fi
         fi
         """
         let lines = try await run(host, script)
         var p = Probe(home: "", directory: directory)
         var includeLines: [String]?
+        var includeError: String?
         for line in lines {
             if let v = value(line, "@home") { p.home = v }
             else if let v = value(line, "@dir") { p.directory = v }
@@ -82,10 +88,12 @@ enum RemoteGit {
             else if let v = value(line, "@repo") { p.repo = v }
             else if let v = value(line, "@branch") { p.branch = v }
             else if line == "@include" { includeLines = [] }
+            else if let v = value(line, "@include_err") { includeError = v }
             else if line == "@i" { includeLines?.append("") }
             else if line.hasPrefix("@i ") { includeLines?.append(String(line.dropFirst(3))) }
         }
         p.include = includeLines?.joined(separator: "\n")
+        if let includeError { p.includeError = includeError }
         return p
     }
 
@@ -99,8 +107,11 @@ enum RemoteGit {
             throw Failure(message: "服务器上的“\((probe.directory as NSString).lastPathComponent)”不在 git 仓库里，没法建 worktree。")
         }
         var skipped: [String] = []
+        if let includeError = probe.includeError {
+            skipped.append("\(WorktreeInclude.fileName)（\(includeError)）")
+        }
         var paths: [String] = []
-        let usesFile = probe.include != nil
+        let usesFile = probe.include != nil || probe.includeError != nil
         if let text = probe.include {
             let parsed = WorktreeInclude.parse(text)
             paths = parsed.paths
@@ -186,7 +197,7 @@ enum RemoteGit {
         echo "@branch $(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)"
         from=$(git merge-base \(SSH.quote(worktree.base)) HEAD 2>/dev/null) || from=HEAD
         git diff --numstat --no-renames "$from" | sed 's/^/@n /'
-        git ls-files --others --exclude-standard | head -500 | while IFS= read -r f; do
+        git -c core.quotePath=false ls-files --others --exclude-standard | head -500 | while IFS= read -r f; do
           [ -f "$f" ] && [ "$(wc -c < "$f")" -lt 1000000 ] && grep -Iq . "$f" 2>/dev/null \\
             && echo "@u $(wc -l < "$f")" || echo "@u 0"
         done

@@ -38,10 +38,18 @@ jobs:
 
       - name: Build
         run: |
-          set -o pipefail
+          set -euo pipefail
+          mkdir -p build
           xcodegen generate --quiet
-          xcodebuild -project Waitlight.xcodeproj -scheme Waitlight -configuration Debug \
-            -derivedDataPath build/DerivedData build | tail -n 30
+          if ! xcodebuild -project Waitlight.xcodeproj -scheme Waitlight -configuration Debug \
+            -derivedDataPath build/DerivedData build > build/debug.log 2>&1; then
+            echo "::group::Compiler errors"
+            grep -E "error:|fatal error:" build/debug.log || true
+            echo "::endgroup::"
+            tail -n 60 build/debug.log
+            exit 1
+          fi
+          tail -n 20 build/debug.log
 
       - name: Check the app bundle
         run: |
