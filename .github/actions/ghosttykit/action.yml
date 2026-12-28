@@ -47,4 +47,10 @@ runs:
     - name: Build GhosttyKit
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
-      run: scripts/build-ghosttykit.sh
+      run: |
+        # Prefetch dependencies with curl so Zig's built-in HTTP/TLS fetcher
+        # (which intermittently segfaults with 0xaaaaaaaaaaaaaaaa on macos-26)
+        # never runs. Unset setup-zig's shared global/local cache env vars too.
+        unset ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+        scripts/prefetch-zig-deps.sh
+        ZIG_SYSTEM_DIR="$PWD/vendor/zig-deps/pkg" scripts/build-ghosttykit.sh
