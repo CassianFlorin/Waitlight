@@ -27,12 +27,17 @@ enum AgentHook {
         let pane = env[paneEnv] ?? ""
         var name = mode
         var message: String?
+        // A hook registered for one kind of an event says which (see DropIn).
+        // Apply before checking PermissionRequest so Grok's mapped Notification gets the tool fallback.
+        if let event = env[eventEnv], !event.isEmpty { name = event }
         if mode == "claude" {
             // Claude Code, Grok and Codex all pass the hook payload as JSON on
             // stdin, with the event in `hook_event_name`.
             let data = FileHandle.standardInput.readDataToEndOfFile()
             if let e = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                name = (e["hook_event_name"] as? String) ?? name
+                if env[eventEnv]?.isEmpty != false {
+                    name = (e["hook_event_name"] as? String) ?? name
+                }
                 message = e["message"] as? String
                 // A permission request names the tool rather than carrying a message.
                 if message == nil, name == "PermissionRequest", let tool = e["tool_name"] as? String {
@@ -40,8 +45,6 @@ enum AgentHook {
                 }
             }
         }
-        // A hook registered for one kind of an event says which (see DropIn).
-        if let event = env[eventEnv], !event.isEmpty { name = event }
         if !pane.isEmpty {
             let payload = [pane, name, message ?? ""].joined(separator: "\t")
             DistributedNotificationCenter.default().postNotificationName(
@@ -63,7 +66,12 @@ enum AgentHook {
         switch agent.hooks {
         case .claude:
             let extra = launchArguments(for: agent)
-            return extra.isEmpty ? line : "\(line) \(extra)"
+            guard !extra.isEmpty else { return line }
+            // Insert right after the executable so `--settings` is never swallowed after `--`.
+            if let exe = agent.executable, line.hasPrefix(exe) {
+                return exe + " \(extra)" + line.dropFirst(exe.count)
+            }
+            return "\(line) \(extra)"
         case .codex:
             // The profile goes right after the executable: it is a global
             // option, and what follows may be a subcommand ("resume …").

@@ -367,6 +367,8 @@ struct ServerManagerView: View {
 
     // MARK: Actions
 
+    @State private var probeTargets: [String: String] = [:]
+
     private func visibilityBinding(_ row: Row) -> Binding<RemoteHost.SidebarVisibility> {
         Binding(get: { row.visibility }, set: { v in
             guard v != row.visibility else { return }
@@ -377,6 +379,7 @@ struct ServerManagerView: View {
                 // 固定 saves it as a server: the row (and its id) changes.
                 if let saved = workspace.setVisibility(v, ofAlias: a) {
                     let newID = "host:" + saved.id.uuidString
+                    probeTargets[row.id] = newID
                     if let p = probes.removeValue(forKey: row.id) { probes[newID] = p }
                     if selection == row.id { selection = newID }
                 }
@@ -410,11 +413,13 @@ struct ServerManagerView: View {
         let host = probeHost(row)
         probes[id] = .running
         Task {
-            switch await workspace.testConnection(host) {
+            let result = await workspace.testConnection(host)
+            let resolvedID = probeTargets.removeValue(forKey: id) ?? id
+            switch result {
             case .success(let r):
-                probes[id] = .ok(r.info, seconds: r.seconds, multiplexer: r.info.multiplexer(for: host.persistence))
+                probes[resolvedID] = .ok(r.info, seconds: r.seconds, multiplexer: r.info.multiplexer(for: host.persistence))
             case .failure(let e):
-                probes[id] = .failed(e.message.isEmpty ? "连接失败" : e.message)
+                probes[resolvedID] = .failed(e.message.isEmpty ? "连接失败" : e.message)
             }
         }
     }

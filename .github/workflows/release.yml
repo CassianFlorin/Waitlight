@@ -14,9 +14,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Build, sign, notarize & publish
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -129,8 +134,12 @@ jobs:
             # Re-running a release replaces its assets instead of failing.
             gh release upload "$TAG" "${FILES[@]}" --clobber
           else
-            gh release create "$TAG" "${FILES[@]}" --title "Waitlight $VERSION" \
+            # Upload all assets to a draft first so /releases/latest/download/appcast.xml
+            # never 404s mid-upload.
+            gh release create "$TAG" --draft --title "Waitlight $VERSION" \
               --notes-file "$NOTES" --generate-notes
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+            gh release edit "$TAG" --draft=false
           fi
 
       # Point the Homebrew cask (brew install --cask cassianflorin/tap/waitlight)

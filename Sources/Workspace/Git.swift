@@ -58,8 +58,15 @@ enum Git {
         p.standardOutput = out
         p.standardError = err
         try p.run()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = err.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
-        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else {
             let message = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,10 +134,10 @@ enum Git {
         \(baseStep)
         printf '\(sectionMark)numstat\\n'
         \(g) -C \(d) diff --numstat --no-renames "$from" 2>/dev/null
+        top=$(\(g) -C \(d) rev-parse --show-toplevel 2>/dev/null)
+        printf '\(sectionMark)top\\n%s\\n' "$top"
         printf '\(sectionMark)files\\n'
-        \(g) -C \(d) ls-files --others --exclude-standard 2>/dev/null
-        printf '\(sectionMark)top\\n'
-        \(g) -C \(d) rev-parse --show-toplevel 2>/dev/null
+        \(g) -C "${top:-\(d)}" -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null
         exit 0
         """
     }
@@ -210,6 +217,7 @@ enum Git {
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         lineCacheLock.lock()
+        if lineCache.count > 2000 { lineCache.removeAll(keepingCapacity: true) }
         if let hit = lineCache[path], hit.mtime == mtime, hit.size == size {
             lineCacheLock.unlock()
             return hit.lines

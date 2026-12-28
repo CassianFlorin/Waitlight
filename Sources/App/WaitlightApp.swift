@@ -30,12 +30,12 @@ struct WaitlightApp: App {
                 .environmentObject(workspace.catalog)
                 .frame(minWidth: 720, minHeight: 420)
                 .onAppear {
-                    appDelegate.workspace = workspace
                     AppUpdater.shared.workspace = workspace
                     #if DEBUG
                     DebugHooks.install(workspace)
                     #endif
                     if workspace.sessions.isEmpty { workspace.restore() }
+                    appDelegate.attach(workspace)
                 }
         }
         .windowToolbarStyle(.unifiedCompact)
@@ -72,6 +72,11 @@ struct AppCommands: Commands {
         workspace.selected?.focusedPane?.terminal.performBindingAction(action)
     }
 
+    private func isMainWindow(_ window: NSWindow) -> Bool {
+        guard let raw = window.identifier?.rawValue else { return false }
+        return raw == "main" || raw.hasPrefix("main-")
+    }
+
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             if updater.isEnabled {
@@ -81,10 +86,10 @@ struct AppCommands: Commands {
         }
 
         CommandGroup(replacing: .newItem) {
-            // ⌘⇧1…9 follow the order in 管理 Agent.
+            // ⌃⌘1…9 avoid macOS system Screenshot hotkeys (⌘⇧3/4/5).
             ForEach(Array(catalog.available.prefix(9).enumerated()), id: \.element.id) { i, kind in
                 Button("新建 \(kind.name)…") { NewSessionPanel.present(kind: kind, in: workspace) }
-                    .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .shift])
+                    .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .control])
             }
             Divider()
             Button("恢复之前的对话…") { workspace.showResume() }
@@ -135,11 +140,18 @@ struct AppCommands: Commands {
                 .keyboardShortcut(.return, modifiers: [.command, .shift])
             Button("均分窗格") { act("equalize_splits") }
                 .keyboardShortcut("=", modifiers: [.command, .control])
-            Divider()
-            Button("关闭窗格") { act("close_surface") }
-                .keyboardShortcut("w", modifiers: .command)
             }
             .disabled(!hasSession)
+            Divider()
+            Button("关闭窗格") {
+                if let key = NSApp.keyWindow, !isMainWindow(key) {
+                    key.performClose(nil)
+                } else if hasSession {
+                    act("close_surface")
+                }
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .disabled(!hasSession && (NSApp.keyWindow.map(isMainWindow) ?? true))
         }
 
         // ⌘P is 跳转或新建 here, not Print.
@@ -160,6 +172,12 @@ struct AppCommands: Commands {
                 .keyboardShortcut("]", modifiers: [.command, .shift])
             Button("上一个会话") { workspace.gotoSession(-1) }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
+            Menu("切换会话") {
+                ForEach(1...9, id: \.self) { i in
+                    Button("第 \(i) 个会话") { workspace.gotoSession(Int32(i)) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(i)")), modifiers: .command)
+                }
+            }
             Button("跳到等待中的会话") { workspace.selectNextNeedingAttention() }
                 .keyboardShortcut("j", modifiers: [.command, .shift])
             Divider()
@@ -180,24 +198,76 @@ struct AppCommands: Commands {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var workspace: Workspace?
+    private var pendingOpenURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Waitlight is always dark: it sits on a (translucent) terminal background.
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        NSApp.servicesProvider = self
+        stripSystemCloseShortcut()
         updateColorScheme()
         DistributedNotificationCenter.default().addObserver(
             forName: .init("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
         ) { [weak self] _ in self?.updateColorScheme() }
     }
 
+    private func stripSystemCloseShortcut() {
+        // Prevent File → Close (⌘W) from closing the main window and quitting
+        // Waitlight when focus is in the sidebar, dashboard, or monitor panel.
+        guard let mainMenu = NSApp.mainMenu else { return }
+        for item in mainMenu.items {
+            guard let submenu = item.submenu else { continue }
+            for sub in submenu.items where sub.action == #selector(NSWindow.performClose(_:)) && sub.keyEquivalent == "w" {
+                sub.keyEquivalent = ""
+            }
+        }
+    }
+
+    @objc func openFolderService(_ pboard: NSPasteboard, userData: String?,
+                                 error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        var urls: [URL] = []
+        if let fileURLs = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !fileURLs.isEmpty {
+            urls = fileURLs
+        } else if let text = pboard.string(forType: .string) {
+            for line in text.components(separatedBy: .newlines) {
+                let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty { urls.append(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)) }
+            }
+        }
+        guard !urls.isEmpty else { return }
+        application(NSApp, open: urls)
+    }
+
+    @MainActor
+    func attach(_ workspace: Workspace) {
+        self.workspace = workspace
+        let urls = pendingOpenURLs
+        pendingOpenURLs.removeAll()
+        for url in urls { workspace.openExternal(url) }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            guard !urls.isEmpty else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            if let workspace {
+                for url in urls { workspace.openExternal(url) }
+            } else {
+                pendingOpenURLs.append(contentsOf: urls)
+            }
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated { workspace?.persist() }
+        AskpassBroker.shared.stop()
     }
 
     private func updateColorScheme() {
-        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
         GhosttyRuntime.shared.setColorScheme(dark: dark)
     }
 }

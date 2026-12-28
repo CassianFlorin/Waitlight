@@ -24,6 +24,7 @@ struct ContentView: View {
                         .toolbarBackground(.hidden, for: .windowToolbar)
                 } else {
                     EmptyStateView()
+                        .toolbarBackground(.hidden, for: .windowToolbar)
                 }
             }
             // 性能 panel. A collapsed inspector keeps its content alive, so build
@@ -186,18 +187,22 @@ struct EmptyStateView: View {
                 .font(.system(size: 40, weight: .light))
                 .foregroundStyle(.secondary)
             Text("还没有会话").font(.title3)
-            HStack {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 8)], spacing: 8) {
                 ForEach(catalog.available) { kind in
                     Button {
                         NewSessionPanel.present(kind: kind, in: workspace)
                     } label: {
                         Label(kind.name, systemImage: kind.symbol)
+                            .frame(maxWidth: .infinity)
                     }
                     .controlSize(.large)
                 }
             }
+            .frame(maxWidth: 560)
+            .padding(.horizontal, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 

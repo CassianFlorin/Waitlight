@@ -7,7 +7,7 @@ final class PaneView: NSView {
     let terminal: TerminalSurfaceView
     /// True for the session's first pane: the one its agent or ssh connection
     /// was started in (vs. panes split off later).
-    let isPrimary: Bool
+    var isPrimary: Bool
     /// The agent running in this pane, if any. Changed only through the
     /// owning AgentSession, which publishes the change.
     var agent: PaneAgent?
@@ -174,10 +174,17 @@ final class ScrollIndicator: NSView {
 
     func flash() {
         hideWork?.cancel()
-        alphaValue = 1
+        cancelFadeAndShow()
         let work = DispatchWorkItem { [weak self] in self?.hide(now: false) }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func cancelFadeAndShow() {
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            animator().alphaValue = 1
+        }
     }
 
     private func hide(now: Bool) {
@@ -207,7 +214,7 @@ final class ScrollIndicator: NSView {
         guard scrollable else { return }
         hovering = true
         hideWork?.cancel()
-        alphaValue = 1
+        cancelFadeAndShow()
         needsDisplay = true
     }
 
@@ -218,6 +225,7 @@ final class ScrollIndicator: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard scrollable else { return }
         let p = convert(event.locationInWindow, from: nil)
         if knobRect.insetBy(dx: -4, dy: 0).contains(p) {
             dragAnchor = (p.y, offset)
@@ -324,9 +332,18 @@ final class SearchBar: NSVisualEffectView, NSSearchFieldDelegate {
     }
 
     func reset() {
+        debounce?.cancel()
+        debounce = nil
         field.stringValue = ""
         total = -1
         selected = -1
+    }
+
+    private func flushPendingSearch() {
+        guard let pending = debounce else { return }
+        pending.cancel()
+        debounce = nil
+        onChange?(field.stringValue)
     }
 
     private func updateCount() {
@@ -347,6 +364,7 @@ final class SearchBar: NSVisualEffectView, NSSearchFieldDelegate {
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
+            flushPendingSearch()
             let back = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
             onNavigate?(!back)
             return true
@@ -363,14 +381,15 @@ final class SearchBar: NSVisualEffectView, NSSearchFieldDelegate {
         if event.modifierFlags.contains(.command),
            event.charactersIgnoringModifiers?.lowercased() == "g",
            window?.firstResponder === field.currentEditor() {
+            flushPendingSearch()
             onNavigate?(!event.modifierFlags.contains(.shift))
             return true
         }
         return super.performKeyEquivalent(with: event)
     }
 
-    @objc private func goPrev() { onNavigate?(false) }
-    @objc private func goNext() { onNavigate?(true) }
+    @objc private func goPrev() { flushPendingSearch(); onNavigate?(false) }
+    @objc private func goNext() { flushPendingSearch(); onNavigate?(true) }
     @objc private func doClose() { onClose?() }
 }
 

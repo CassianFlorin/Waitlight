@@ -3,10 +3,49 @@ import Security
 
 /// Builds ssh invocations for a RemoteHost.
 enum SSH {
-    /// Single-quote for a POSIX shell.
+    /// Single-quote for a POSIX shell and strip ASCII control characters
+    /// (which could otherwise be interpreted by a local PTY line discipline).
     static func quote(_ s: String) -> String {
-        if !s.isEmpty, s.allSatisfy({ $0.isLetter || $0.isNumber || "@%+=:,./-_".contains($0) }) { return s }
-        return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let clean = String(s.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f })
+        if !clean.isEmpty, clean.allSatisfy({ ($0.isASCII && ($0.isLetter || $0.isNumber)) || "@%+:.,/-_".contains($0) }) {
+            return clean
+        }
+        return "'" + clean.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Shell-style tokenizer for user-supplied extra ssh arguments.
+    static func splitArguments(_ raw: String) -> [String] {
+        var args: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaping = false
+        for ch in raw {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaping = true
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                continue
+            }
+            if (ch == " " || ch == "\t") && !inSingle && !inDouble {
+                if !current.isEmpty { args.append(current); current = "" }
+                continue
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty { args.append(current) }
+        return args
     }
 
     /// tmux/zellij-safe session name. The default, "agentdeck", dates from when
@@ -34,7 +73,7 @@ enum SSH {
         a += ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
         if interactive { a.append("-t") }
         if let extra = host.extraArguments, !extra.isEmpty {
-            a += extra.split(separator: " ").map(String.init)
+            a += splitArguments(extra)
         }
         return a
     }
@@ -96,25 +135,36 @@ enum SSH {
 
     /// The full line typed into the local shell to connect.
     static func commandLine(for host: RemoteHost, sessionName: String?,
-                            directory: String? = nil, startLine: String? = nil) -> String {
+                            directory: String? = nil, startLine: String? = nil,
+                            preview: Bool = false) -> String {
         commandLine(for: host, remoteCommand: remoteCommand(for: host, sessionName: sessionName,
-                                                             directory: directory, startLine: startLine))
+                                                             directory: directory, startLine: startLine),
+                    preview: preview)
     }
 
     /// Same, running `remoteCommand` (nil = the login shell) on the server.
-    static func commandLine(for host: RemoteHost, remoteCommand: String?) -> String {
+    static func commandLine(for host: RemoteHost, remoteCommand: String?, preview: Bool = false) -> String {
         var env = ["TERM=\(quote(host.term.isEmpty ? "xterm-256color" : host.term))"]
         if host.auth == .password, let exe = Bundle.main.executablePath {
-            env += ["SSH_ASKPASS=\(quote(exe))", "SSH_ASKPASS_REQUIRE=force",
-                    "\(Askpass.hostEnv)=\(host.id.uuidString)"]
+            if preview {
+                env += ["SSH_ASKPASS=\(quote(exe))", "SSH_ASKPASS_REQUIRE=force", "\(Askpass.modeEnv)=1"]
+            } else if let pw = HostKeychain.password(for: host.id),
+                      let ticket = AskpassBroker.shared.issue(password: pw, targetHost: host.host, jumpHost: host.jumpHost, uses: 2, ttl: 120) {
+                env += ["SSH_ASKPASS=\(quote(exe))", "SSH_ASKPASS_REQUIRE=force", "\(Askpass.modeEnv)=1",
+                        "\(AskpassBroker.socketEnv)=\(quote(ticket.socket))",
+                        "\(AskpassBroker.tokenEnv)=\(quote(ticket.token))"]
+            } else {
+                env += ["SSH_ASKPASS=\(quote(exe))", "SSH_ASKPASS_REQUIRE=force", "\(Askpass.modeEnv)=1"]
+            }
         }
         // `command` skips shell-integration's ssh wrapper (ghostty +ssh), so the
         // host's own TERM setting is what the server sees.
         #if DEBUG
         if isFaked { return "sh -c " + quote(remoteCommand ?? "exec \"$SHELL\" -l") }
         #endif
-        var parts = env + ["command", "ssh"] + options(for: host, interactive: true).map(quote) + [quote(host.host)]
-        if let remoteCommand { parts.append(quote(remoteCommand)) }
+        var parts = env + ["command", "ssh"] + options(for: host, interactive: true).map(quote) + ["--", quote(host.host)]
+        // Wrap POSIX remote scripts in `sh -c` so fish/tcsh login shells still work.
+        if let remoteCommand { parts.append(quote("sh -c " + quote(remoteCommand))) }
         return parts.joined(separator: " ") + "; printf " + quote(terminalReset)
     }
 
@@ -146,45 +196,96 @@ enum SSH {
     /// Run a non-interactive command on the host (connection test, listing sessions).
     /// With `input`, that file is the command's stdin.
     static func run(_ host: RemoteHost, command: String, timeout: TimeInterval = 15,
-                    verbose: Bool = false, input: URL? = nil) async -> ProbeResult {
+                    verbose: Bool = false, input: URL? = nil,
+                    passwordOverride: String? = nil) async -> ProbeResult {
         await withCheckedContinuation { cont in
-            let p = backgroundProcess(host, command: command, verbose: verbose)
+            let p = backgroundProcess(host, command: command, verbose: verbose, passwordOverride: passwordOverride)
+            let openedInput: FileHandle?
             if let input {
                 guard let fh = try? FileHandle(forReadingFrom: input) else {
                     cont.resume(returning: ProbeResult(ok: false, output: "读不了 \(input.path)"))
                     return
                 }
+                openedInput = fh
                 p.standardInput = fh
             } else {
+                openedInput = nil
                 p.standardInput = FileHandle.nullDevice
             }
+            let inputHandle = openedInput
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
 
-            // Exactly one of termination / timeout / launch failure resumes.
-            final class Once: @unchecked Sendable {
+            // Drain stdout+stderr concurrently to avoid deadlocking on the 64 KB pipe buffer.
+            final class State: @unchecked Sendable {
                 private let lock = NSLock()
-                private var done = false
-                func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+                private var data = Data()
+                private var exited = false
+                private var eof = false
+                private var status: Int32 = -1
+                private var resumed = false
+                var timeoutWork: DispatchWorkItem?
+                func append(_ chunk: Data) { lock.lock(); data.append(chunk); lock.unlock() }
+                func markEOF() -> (Bool, Int32, Data) {
+                    lock.lock(); defer { lock.unlock() }
+                    eof = true
+                    if exited && !resumed { resumed = true; return (true, status, data) }
+                    return (false, 0, Data())
+                }
+                func markExited(_ code: Int32) -> (Bool, Int32, Data) {
+                    lock.lock(); defer { lock.unlock() }
+                    exited = true; status = code
+                    if eof && !resumed { resumed = true; return (true, status, data) }
+                    return (false, 0, Data())
+                }
+                func claimFailure() -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
             }
-            let once = Once()
+            let state = State()
+            let readHandle = pipe.fileHandleForReading
             let finish: @Sendable (ProbeResult) -> Void = { r in
-                if once.claim() { cont.resume(returning: r) }
+                state.timeoutWork?.cancel()
+                state.timeoutWork = nil
+                readHandle.readabilityHandler = nil
+                try? inputHandle?.close()
+                cont.resume(returning: r)
+            }
+            readHandle.readabilityHandler = { h in
+                let chunk = h.availableData
+                if chunk.isEmpty {
+                    h.readabilityHandler = nil
+                    let (ready, code, data) = state.markEOF()
+                    if ready { finish(ProbeResult(ok: code == 0, output: String(decoding: data, as: UTF8.self))) }
+                } else {
+                    state.append(chunk)
+                }
             }
             p.terminationHandler = { proc in
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                finish(ProbeResult(ok: proc.terminationStatus == 0,
-                                   output: String(decoding: data, as: UTF8.self)))
+                state.timeoutWork?.cancel()
+                let (ready, code, data) = state.markExited(proc.terminationStatus)
+                if ready { finish(ProbeResult(ok: code == 0, output: String(decoding: data, as: UTF8.self))) }
             }
             do { try p.run() } catch {
-                finish(ProbeResult(ok: false, output: error.localizedDescription))
+                if state.claimFailure() { finish(ProbeResult(ok: false, output: error.localizedDescription)) }
                 return
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if p.isRunning { p.terminate() }
-                finish(ProbeResult(ok: false, output: "超时（\(Int(timeout)) 秒）"))
+            let work = DispatchWorkItem {
+                if p.isRunning {
+                    let pid = p.processIdentifier
+                    p.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                        if p.isRunning { kill(pid, SIGKILL) }
+                    }
+                }
+                if state.claimFailure() { finish(ProbeResult(ok: false, output: "超时（\(Int(timeout)) 秒）")) }
             }
+            state.timeoutWork = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: work)
         }
     }
 
@@ -213,7 +314,8 @@ enum SSH {
     /// A non-interactive ssh to `host` running `command`, not yet started.
     /// Never prompts in a terminal: passwords come from the Keychain through
     /// SSH_ASKPASS, everything else runs in BatchMode.
-    static func backgroundProcess(_ host: RemoteHost, command: String, verbose: Bool = false) -> Process {
+    static func backgroundProcess(_ host: RemoteHost, command: String, verbose: Bool = false,
+                                  passwordOverride: String? = nil) -> Process {
         let p = Process()
         #if DEBUG
         if isFaked {
@@ -228,14 +330,20 @@ enum SSH {
         if verbose { args.append("-v") }
         var env = ProcessInfo.processInfo.environment
         if host.auth == .password, let exe = Bundle.main.executablePath {
+            args += ["-o", "NumberOfPasswordPrompts=1"]
             env["SSH_ASKPASS"] = exe
             env["SSH_ASKPASS_REQUIRE"] = "force"
-            env[Askpass.hostEnv] = host.id.uuidString
+            env[Askpass.modeEnv] = "1"
+            if let pw = passwordOverride ?? HostKeychain.password(for: host.id),
+               let ticket = AskpassBroker.shared.issue(password: pw, targetHost: host.host, jumpHost: host.jumpHost, uses: 1, ttl: 30) {
+                env[AskpassBroker.socketEnv] = ticket.socket
+                env[AskpassBroker.tokenEnv] = ticket.token
+            }
         } else {
             // Never hang on a prompt nobody can see.
             args += ["-o", "BatchMode=yes"]
         }
-        args += [host.host, command]
+        args += ["--", host.host, command]
         p.arguments = args
         p.environment = env
         return p
@@ -262,7 +370,7 @@ enum SSH {
     }
 
     /// One round trip: OS, which multiplexers exist, and their sessions.
-    static func inspect(_ host: RemoteHost) async -> Result<ServerInfo, ProbeError> {
+    static func inspect(_ host: RemoteHost, passwordOverride: String? = nil) async -> Result<ServerInfo, ProbeError> {
         let script = """
         echo "@sys $(uname -sr 2>/dev/null)"; \
         echo "@os $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')"; \
@@ -270,10 +378,12 @@ enum SSH {
         command -v zellij >/dev/null 2>&1 && echo "@zellij $(zellij --version 2>/dev/null)" && zellij ls -n -s 2>/dev/null | sed 's/^/@z /'; \
         true
         """
-        let r = await run(host, command: script)
+        let r = await run(host, command: "sh -c " + quote(script), passwordOverride: passwordOverride)
         guard r.ok else {
             var message = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let hint = await diagnose(host, failure: message) { message += "\n\n" + hint }
+            if let hint = await diagnose(host, failure: message, passwordOverride: passwordOverride) {
+                message += "\n\n" + hint
+            }
             return .failure(ProbeError(message: message))
         }
         var info = ServerInfo(system: "", hasTmux: false, hasZellij: false, sessions: [])
@@ -283,13 +393,17 @@ enum SSH {
             let v = line.dropFirst(tag.count).trimmingCharacters(in: .whitespaces)
             return v.isEmpty ? nil : v
         }
+        func cleanSession(_ s: String) -> String? {
+            let cleaned = String(s.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f })
+            return cleaned.isEmpty ? nil : cleaned
+        }
         for line in r.output.components(separatedBy: .newlines) {
             if line.hasPrefix("@sys ") { info.system = String(line.dropFirst(5)) }
             else if line.hasPrefix("@os") { osName = rest(line, "@os") ?? "" }
             else if line.hasPrefix("@tmux") { info.hasTmux = true; info.tmuxVersion = rest(line, "@tmux") }
             else if line.hasPrefix("@zellij") { info.hasZellij = true; info.zellijVersion = rest(line, "@zellij") }
-            else if line.hasPrefix("@t ") { tmuxSessions.append(String(line.dropFirst(3))) }
-            else if line.hasPrefix("@z ") { zellijSessions.append(String(line.dropFirst(3))) }
+            else if line.hasPrefix("@t "), let s = cleanSession(String(line.dropFirst(3))) { tmuxSessions.append(s) }
+            else if line.hasPrefix("@z "), let s = cleanSession(String(line.dropFirst(3))) { zellijSessions.append(s) }
         }
         // "Ubuntu 22.04.4 LTS" reads better than "Linux 5.15.0-…".
         if !osName.isEmpty { info.system = osName }
@@ -306,9 +420,10 @@ enum SSH {
     /// "Connection closed" during key exchange is opaque; look at what the
     /// other end actually sent. A proxy/TUN in the path often answers port 22
     /// with an HTTP error instead of an SSH banner.
-    private static func diagnose(_ host: RemoteHost, failure: String) async -> String? {
+    private static func diagnose(_ host: RemoteHost, failure: String,
+                                 passwordOverride: String? = nil) async -> String? {
         guard failure.contains("Connection closed") || failure.contains("kex_exchange_identification") else { return nil }
-        let v = await run(host, command: "true", timeout: 12, verbose: true)
+        let v = await run(host, command: "true", timeout: 12, verbose: true, passwordOverride: passwordOverride)
         // e.g. "debug1: kex_exchange_identification: banner line 0: HTTP/1.1 403 Forbidden"
         // ssh -v output uses \r\n, which Swift treats as one Character.
         let banner = v.output.components(separatedBy: .newlines).compactMap { line -> String? in
@@ -354,12 +469,16 @@ enum HostKeychain {
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: service,
                                    kSecAttrAccount as String: id.uuidString]
-        let data = Data(password.utf8)
-        if SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
+        let attrs: [String: Any] = [kSecValueData as String: Data(password.utf8),
+                                    kSecAttrLabel as String: "Waitlight SSH: \(label)"]
+        var status = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
             var add = base
-            add[kSecValueData as String] = data
-            add[kSecAttrLabel as String] = "Waitlight SSH: \(label)"
-            SecItemAdd(add as CFDictionary, nil)
+            for (k, v) in attrs { add[k] = v }
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        if status != errSecSuccess {
+            NSLog("Waitlight: Keychain setPassword failed with OSStatus %d", status)
         }
     }
 
@@ -378,17 +497,20 @@ enum HostKeychain {
 /// - Anything else (host-key confirmation, key passphrase, OTP) gets a small
 ///   native dialog, so first connections and 2FA still work.
 enum Askpass {
-    static let hostEnv = "WAITLIGHT_ASKPASS_HOST"
+    static let modeEnv = "WAITLIGHT_ASKPASS"
 
     /// Call first thing at launch.
     static func runIfRequested() {
         let env = ProcessInfo.processInfo.environment
-        guard let hostID = env[hostEnv], env["SSH_ASKPASS"] != nil else { return }
+        guard env[modeEnv] == "1", env["SSH_ASKPASS"] != nil else { return }
+        let socket = env[AskpassBroker.socketEnv]
+        let token = env[AskpassBroker.tokenEnv]
         let prompt = CommandLine.arguments.dropFirst().joined(separator: " ")
         let lower = prompt.lowercased()
 
-        if lower.contains("password"), !lower.contains("passphrase"),
-           let id = UUID(uuidString: hostID), let pw = HostKeychain.password(for: id) {
+        if let socket, let token,
+           lower.contains("password"), !lower.contains("passphrase"),
+           let pw = AskpassBroker.redeem(socketPath: socket, token: token, prompt: prompt) {
             FileHandle.standardOutput.write(Data((pw + "\n").utf8))
             exit(0)
         }

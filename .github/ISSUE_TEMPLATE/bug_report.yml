@@ -22,7 +22,7 @@ body:
     attributes:
       label: Waitlight version / Waitlight 版本
       description: Waitlight → About Waitlight / 关于 Waitlight
-      placeholder: "0.9.0"
+      placeholder: "0.13.2"
     validations:
       required: true
   - type: input

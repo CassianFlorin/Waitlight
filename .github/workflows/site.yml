@@ -29,6 +29,9 @@ jobs:
           # The deploy branch is fast-forwarded, so the history between it
           # and main has to be here.
           fetch-depth: 0
+      - name: Check generated pages are up to date
+        run: python3 scripts/build-site.py --check
+
       # A plain push: it only succeeds as a fast-forward, so the deploy
       # branch can never lose commits. GitHub refuses it when the commits
       # being published touch .github/workflows (the default token may not

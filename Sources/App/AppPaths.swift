@@ -6,7 +6,7 @@ import Foundation
 /// workspace, hosts, caches and debug channel) — e.g. for testing next to the
 /// copy you are actually using:
 ///
-///   open -n --env WAITLIGHT_HOME=/tmp/ad-test build/.../Waitlight.app
+///   open -n --env WAITLIGHT_HOME=/tmp/wl-test build/.../Waitlight.app
 enum AppPaths {
     static let override: URL? = ProcessInfo.processInfo.environment["WAITLIGHT_HOME"].map {
         URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true)

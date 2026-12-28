@@ -184,7 +184,7 @@ struct GhosttyTheme: Identifiable, Equatable {
             case "foreground": fg = Color(hex: parts[1])
             case "palette":
                 let p = parts[1].split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if p.count == 2, let i = Int(p[0]), i < 16, let c = Color(hex: p[1]) { palette[i] = c }
+                if p.count == 2, let i = Int(p[0]), (0..<16).contains(i), let c = Color(hex: p[1]) { palette[i] = c }
             default: break
             }
         }
@@ -260,11 +260,14 @@ final class TerminalSettingsModel: ObservableObject {
         loaded = true
         Task.detached(priority: .userInitiated) {
             let themes = GhosttyTheme.loadAll()
-            await MainActor.run { self.themes = themes }
+            let fonts = MonospacedFonts.load()
+            let cjkFonts = MonospacedFonts.loadCJK()
+            await MainActor.run {
+                self.themes = themes
+                self.fonts = fonts
+                self.cjkFonts = cjkFonts
+            }
         }
-        // NSFontManager is happiest on the main thread; it's quick enough.
-        fonts = MonospacedFonts.load()
-        cjkFonts = MonospacedFonts.loadCJK()
     }
 
     /// Steppers fire continuously; settle before rebuilding the Ghostty config.
@@ -288,7 +291,7 @@ struct TerminalSettingsView: View {
     var body: some View {
         Form {
             Section {
-                TerminalPreview(options: model.options, userFontSize: model.user.fontSize)
+                TerminalPreview(options: model.options, userFontSize: model.user.fontSize, userCursorStyle: model.user.cursorStyle)
                     .listRowInsets(EdgeInsets())
             }
 
@@ -528,6 +531,7 @@ private struct ThemeSwatch: View {
 private struct TerminalPreview: View {
     let options: TerminalOptions
     let userFontSize: Double
+    let userCursorStyle: String
     @State private var colors = GhosttyRuntime.shared.currentColors()
 
     private var font: Font {
@@ -565,7 +569,7 @@ private struct TerminalPreview: View {
 
     @ViewBuilder private var cursor: some View {
         let h = min(options.fontSize ?? userFontSize, 18) * 1.2
-        switch options.cursorStyle {
+        switch options.cursorStyle ?? userCursorStyle {
         case "bar": Rectangle().fill(colors.foreground).frame(width: 2, height: h)
         case "underline": Rectangle().fill(colors.foreground).frame(width: h * 0.55, height: 2)
             .frame(height: h, alignment: .bottom)

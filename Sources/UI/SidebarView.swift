@@ -130,6 +130,7 @@ struct SidebarView: View {
     private func menu(for session: AgentSession) -> some View {
         if session.remote != nil {
             Button("重新连接") { workspace.reconnect(session) }
+                .disabled(!session.isDisconnected)
             if let host = workspace.host(for: session) {
                 Button("编辑服务器…") { workspace.editingHost = host }
             }
@@ -866,28 +867,35 @@ struct PulsingDot: View {
 /// A soft highlight that sweeps across text, for "still working".
 private struct Shimmer: ViewModifier {
     let active: Bool
-    @State private var phase: CGFloat = -1
     @ObservedObject private var visibility = AppVisibility.shared
 
     func body(content: Content) -> some View {
         if active && visibility.isVisible {
             content
-                .overlay {
-                    GeometryReader { geo in
-                        LinearGradient(colors: [.clear, .white.opacity(0.75), .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: geo.size.width * 0.6)
-                            .offset(x: phase * geo.size.width * 1.3)
-                    }
-                    .mask(content)
-                    .allowsHitTesting(false)
-                }
-                .onAppear {
-                    phase = -0.6
-                    withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { phase = 1 }
-                }
+                .overlay { ShimmerOverlay(maskContent: content) }
         } else {
             content
+        }
+    }
+}
+
+/// Separate child view so `@State phase` resets cleanly whenever the window
+/// hides and re-appears.
+private struct ShimmerOverlay<Mask: View>: View {
+    let maskContent: Mask
+    @State private var phase: CGFloat = -0.6
+
+    var body: some View {
+        GeometryReader { geo in
+            LinearGradient(colors: [.clear, .white.opacity(0.75), .clear],
+                           startPoint: .leading, endPoint: .trailing)
+                .frame(width: geo.size.width * 0.6)
+                .offset(x: phase * geo.size.width * 1.3)
+        }
+        .mask(maskContent)
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { phase = 1 }
         }
     }
 }

@@ -11,8 +11,6 @@ struct HostEditor: View {
     @State private var portText = ""
     @State private var testing = false
     @State private var testResult: (ok: Bool, text: String)?
-    /// A password written to the Keychain only so "测试连接" could use it.
-    @State private var storedForTest = false
 
     private let providers = ["ECS", "VPS", "Lightsail", "EC2", "家里", "公司"]
 
@@ -65,7 +63,7 @@ struct HostEditor: View {
                 }
 
                 Section("命令预览") {
-                    Text(SSH.commandLine(for: normalized, sessionName: host.persistence.usesSessionName ? "agentdeck" : nil))
+                    Text(SSH.commandLine(for: normalized, sessionName: host.persistence.usesSessionName ? "agentdeck" : nil, preview: true))
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
                         .foregroundStyle(.secondary)
@@ -85,12 +83,12 @@ struct HostEditor: View {
                 Button(action: test) {
                     if testing { ProgressView().controlSize(.small) } else { Text("测试连接") }
                 }
-                .disabled(host.host.isEmpty || testing)
+                .disabled(!isValidHost || testing)
                 Spacer()
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
                 Button(isNew ? "添加" : "保存", action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(host.host.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!isValidHost)
             }
             .padding(16)
         }
@@ -119,28 +117,36 @@ struct HostEditor: View {
         return h
     }
 
+    private var isValidHost: Bool {
+        let h = host.host.trimmingCharacters(in: .whitespaces)
+        guard !h.isEmpty, !h.hasPrefix("-"),
+              !h.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || $0.value < 0x20 || $0.value == 0x7f }) else {
+            return false
+        }
+        let p = portText.trimmingCharacters(in: .whitespaces)
+        if !p.isEmpty {
+            guard let n = Int(p), (1...65535).contains(n) else { return false }
+        }
+        return true
+    }
+
     private func cancel() {
-        // Don't leave a Keychain item behind for a host that was never added.
-        if isNew && storedForTest { HostKeychain.deletePassword(for: host.id) }
         dismiss()
     }
 
     private func save() {
+        guard isValidHost else { return }
         onSave(normalized, password.isEmpty ? nil : password)
         dismiss()
     }
 
     private func test() {
         let h = normalized
-        // A test with a new password needs it in the Keychain first.
-        if h.auth == .password, !password.isEmpty {
-            HostKeychain.setPassword(password, for: h.id, label: h.name)
-            storedForTest = true
-        }
+        let candidatePassword = (h.auth == .password && !password.isEmpty) ? password : nil
         testing = true
         testResult = nil
         Task {
-            let r = await SSH.inspect(h)
+            let r = await SSH.inspect(h, passwordOverride: candidatePassword)
             await MainActor.run {
                 testing = false
                 switch r {

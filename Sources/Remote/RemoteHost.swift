@@ -288,7 +288,7 @@ enum SSHConfigReader {
         for alias in aliases {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            p.arguments = ["-G", alias]
+            p.arguments = ["-G", "--", alias]
             p.standardInput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             let pipe = Pipe()
@@ -338,16 +338,17 @@ enum SSHConfigReader {
             let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" })
             guard parts.count == 2 else { continue }
             let key = parts[0].lowercased()
-            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            var value = parts[1].trimmingCharacters(in: .whitespaces)
+            if value.hasPrefix("=") { value = value.dropFirst().trimmingCharacters(in: .whitespaces) }
 
             if key == "host" {
-                for name in value.split(separator: " ").map(String.init) {
-                    // Skip patterns and negations; they aren't connectable names.
-                    guard !name.contains("*"), !name.contains("?"), !name.hasPrefix("!") else { continue }
+                for name in value.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init) {
+                    // Skip patterns, negations, and leading-dash option-like tokens.
+                    guard !name.contains("*"), !name.contains("?"), !name.hasPrefix("!"), !name.hasPrefix("-") else { continue }
                     if seen.insert(name).inserted { out.append(name) }
                 }
             } else if key == "include" {
-                for pattern in value.split(separator: " ").map(String.init) {
+                for pattern in value.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init) {
                     let expanded = (pattern as NSString).expandingTildeInPath
                     let full = expanded.hasPrefix("/") ? expanded : sshDir.appendingPathComponent(expanded).path
                     for f in glob(full) {

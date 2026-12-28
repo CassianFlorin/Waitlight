@@ -15,10 +15,20 @@ GHOSTTY="$ROOT/vendor/ghostty"
 OUT="${1:-$ROOT/vendor/zig-deps}"
 mkdir -p "$OUT/tarballs" "$OUT/pkg"
 
-grep -ho 'https://deps.files.ghostty.org/[^"]*' "$GHOSTTY/build.zig.zon" "$GHOSTTY"/pkg/*/build.zig.zon \
-  | sort -u | while read -r url; do
+python3 -I - "$GHOSTTY" <<'EOF' | sort -u | while read -r url; do
+import glob, os, re, sys
+ghostty = sys.argv[1]
+for zon in [os.path.join(ghostty, "build.zig.zon")] + glob.glob(os.path.join(ghostty, "pkg/*/build.zig.zon")):
+    for m in re.finditer(r'\.url\s*=\s*"([^"]+)"\s*,\s*\.hash\s*=\s*"([^"]+)"', open(zon).read()):
+        print(m.group(1))
+EOF
     f="$OUT/tarballs/$(basename "$url")"
-    [ -s "$f" ] || curl -fsSL --retry 3 -o "$f" "$url"
+    if [ ! -s "$f" ]; then
+      tmp="$f.tmp"
+      rm -f "$tmp"
+      curl -fsSL --retry 3 -o "$tmp" "$url"
+      mv "$tmp" "$f"
+    fi
   done
 
 python3 -I - "$GHOSTTY" "$OUT/tarballs" "$OUT/pkg" <<'EOF'
